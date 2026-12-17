@@ -803,18 +803,17 @@ def should_white_line_sprint(
         or stall_ticks > 0
     ):
         return False
-    min_reach = 195.0 if currently_sprinting else 235.0
+    min_reach = 140.0 if currently_sprinting else 160.0
     if float(plan.reach_px) < min_reach:
         return False
-    max_dist = 110.0 if currently_sprinting else 75.0
+    max_dist = 96.0 if currently_sprinting else 76.0
     if float(plan.dist_to_line_px) > max_dist:
         return False
-    max_bearing = 15.0 if currently_sprinting else 10.0
-    max_preview = 22.0 if currently_sprinting else 16.0
+    max_bearing = 18.0 if currently_sprinting else 14.0
+    max_preview = 25.0 if currently_sprinting else 20.0
     if abs(float(plan.bearing_deg)) > max_bearing or abs(float(plan.preview_bearing_deg)) > max_preview:
         return False
-    if (not currently_sprinting) and int(straight_ticks) < 3:
-        return False
+    del straight_ticks  # 保留参数签名兼容；直道满足角度与可达距离即可起跑
     return True
 
 

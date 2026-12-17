@@ -459,7 +459,8 @@ class InlandFishingVisionTests(unittest.TestCase):
         self.assertEqual(infer_cancel_hint(normal_left), ("left", None))
         self.assertEqual(infer_cancel_hint(gold_right), ("right", None))
         self.assertEqual(infer_cancel_hint(far_ahead), (None, "down"))
-        self.assertGreaterEqual(inland_cancel_cooldown_s("out_of_range"), 2.0)
+        self.assertAlmostEqual(inland_cancel_cooldown_s("out_of_range"), 0.5)
+        self.assertGreaterEqual(inland_cancel_cooldown_s("on_target_miss"), 2.0)
         self.assertGreaterEqual(inland_cancel_cooldown_s("no_reticle"), 1.0)
 
         shifted = shift_skip_zones([(350.0, 300.0, 100.0), (200.0, 200.0, 10.0)], shift_dx=10.0, shift_dy=80.0, now=50.0)
@@ -1328,7 +1329,12 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
                             fish_detector_fn=detect, aim_side_effect=aim,
                             reel_side_effect=lambda *_a, **_kw: CastCaught(name="鲤鱼"),
                         )
-                    self.assertEqual(len(aimed), 2, aimed)
+                    if second_result == "hit_cast":
+                        self.assertEqual(len(aimed), 2, aimed)
+                    else:
+                        # 缩短 out_of_range 拉黑时长（2.5s）后，走出屏幕前允许最多一次近距重抛，不会原地死循环
+                        self.assertGreaterEqual(len(aimed), 2, aimed)
+                        self.assertLessEqual(len(aimed), 3, aimed)
                     self.assertGreater(aimed[1].cy, aimed[0].cy)
                     self.assertLess(aimed[1].dist_to_player, aimed[0].dist_to_player)
                     self.assertEqual(result.catches, int(second_result == "hit_cast"))
@@ -1460,7 +1466,7 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
             cx=380, cy=330, area_px=900, peak_contrast=75, box=(350, 310, 60, 40),
             dist_to_player=275, is_gold=False, source="ai_fish",
         )
-        for flick, scan, delay in ((False, 0.025, 0.120), (True, 0.025, 0.050), (True, 0.150, 0.036)):
+        for flick, scan, delay in ((False, 0.025, ilf.FISH_CONFIRM_SETTLE_S), (True, 0.025, 0.050), (True, 0.150, 0.036)):
             runtime = FakeRuntime()
             with (
                 self.subTest(flick=flick, scan=scan),
@@ -1586,7 +1592,8 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
             skip_zones=[],
         )
         self.assertGreater(res2.moved_pulses, 0)
-        self.assertLess(world2.wx, -0.3)
+        leftmost_wx = world2.wx
+        self.assertLess(leftmost_wx, -0.3)
         ilf._return_to_white_line(
             world2,
             world2,
@@ -1594,9 +1601,11 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
             plan_line_fn=plan_white_line_contour_2d,
             skip_zones=[],
         )
-        self.assertGreater(world2.wx, -0.5)
+        # 回线到位判定为 90px（约 0.85 格内），应明显回到比最远靠岸点更靠近白线的位置
+        self.assertGreater(world2.wx, leftmost_wx)
+        self.assertGreater(world2.wx, -0.95)
 
-        # 3. Verify a single turn-in-place zero-shift pulse (pulse 0) does NOT falsely abort shore approach.
+        # 3. 靠岸顶墙 1 次零位移即停；回线因需先转身，首步零位移不提前退出，连续两次零位移才停。
         world3 = _VirtualTileWorld(
             cells,
             start_xy=(0.0, -2.0),
@@ -1605,7 +1614,7 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
             camera_yaw_deg=0.0,
             route_style="line",
         )
-        pulse_shifts = iter([(0.0, 0.0), (55.0, 0.0), (0.0, 0.0), (0.0, 0.0)])
+        pulse_shifts = iter([(0.0, 0.0), (55.0, 0.0)])
         with patch.object(ilf, "_measure_ground_shift_px", side_effect=lambda _a, _b: next(pulse_shifts, (0.0, 0.0))):
             res3 = ilf._approach_shore_airwall(
                 world3,
@@ -1618,8 +1627,31 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
                 skip_zones=[],
             )
         self.assertTrue(res3.hit_airwall)
-        self.assertEqual(res3.moved_pulses, 1)
-        self.assertGreaterEqual(abs(res3.cum_dx), 50.0)
+        self.assertEqual(res3.moved_pulses, 0)
+
+        # 回线验证：首步零位移（转身），第 2 步成功移动，随后两次零位移才停止
+        ret_shifts = iter([(0.0, 0.0), (-40.0, 0.0), (0.0, 0.0), (0.0, 0.0)])
+        ret_calls = 0
+
+        def _fake_ret_shift(_a: np.ndarray, _b: np.ndarray) -> tuple[float, float]:
+            nonlocal ret_calls
+            ret_calls += 1
+            return next(ret_shifts, (0.0, 0.0))
+
+        far_off_plan = LineContour2DPlan(
+            found=True, at_dead_end=False, bearing_deg=0.0, preview_bearing_deg=0.0,
+            dist_to_line_px=260.0, reach_px=300.0, rear_px=1200, mask_px=12000,
+        )
+        fake_approach = ilf._ShoreApproachResult(fish, world3.capture(), ("left",), 4, 160.0, 0.0, True)
+        with patch.object(ilf, "_measure_ground_shift_px", side_effect=_fake_ret_shift):
+            ilf._return_to_white_line(
+                world3,
+                world3,
+                fake_approach,
+                plan_line_fn=lambda _f: far_off_plan,
+                skip_zones=[],
+            )
+        self.assertEqual(ret_calls, 4)
 
     def test_bobber_ripple_requires_visible_water_not_cap_or_glare(self) -> None:
         import cv2
@@ -1650,12 +1682,15 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
         cv2.circle(ripple, center, 30, (220, 220, 220), 5)
         far = FishShadow(cx=1060.0, cy=350.0, area_px=900, peak_contrast=75.0, box=(1020, 325, 80, 50),
                          dist_to_player=420.0, is_gold=False, source="ai_fish")
-        for at in (1.5, 3.5, None):
+        # 按最新脱钩参数（3.5s 起检、连续 8 次未见近鱼触发）验证水波纹保护仅作用于当前一竿
+        check_ticks = [1.5] + [round(3.6 + i * 0.4, 2) for i in range(ilf.ESCAPE_MISS_STREAK)]
+        last_tick = check_ticks[-1]
+        for at in (1.5, last_tick, None):
             with self.subTest(ripple_at=at):
                 check, reset = ilf._make_inland_escape_checker(lambda _: [far], center, segment_frame=lambda _: seg)
                 self.assertFalse(check(ripple, 0.25, 0.0))  # initial splash
-                for t in (1.5, 2.7, 3.1, 3.5):
-                    self.assertEqual(check(ripple if t == at else frame, t, 0.0), at is None and t == 3.5)
+                for t in check_ticks:
+                    self.assertEqual(check(ripple if t == at else frame, t, 0.0), at is None and t == last_tick)
                 if at is not None:
                     reset()  # clearing a popup does not start a new cast
                     for t in (7.6, 8.0, 8.4, 12.0, 13.0, 14.0):
@@ -1667,6 +1702,10 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
         water = np.full(frame.shape[:2], 255, dtype=np.uint8)
         seg = InlandSegResult(white_line_mask=water * 0, water_mask=water, white_line_px=0, water_px=water.size)
         far = FishShadow(1060, 350, 900, 75, (1020, 325, 80, 50), 420)
+        escape_ticks = [round(3.6 + i * 0.4, 2) for i in range(ilf.ESCAPE_MISS_STREAK)]
+        final_non_flick = escape_ticks[-1]
+        final_flick = round(final_non_flick + 0.1, 2)
+        all_ticks = [1.0, 1.4, 1.8, 2.1, 2.5, 2.9, 3.3] + escape_ticks + [final_flick]
         for flick in (False, True):
             for case in ("splash", "lingering", "new_ring"):
                 with (
@@ -1677,7 +1716,7 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
                     check, reset = ilf._make_inland_escape_checker(
                         lambda _: [far], center, flick=flick, segment_frame=lambda _: seg,
                     )
-                    for t in (1.0, 1.4, 1.8, 2.1, 2.5, 2.9, 3.3, 3.7, 3.8):
+                    for t in all_ticks:
                         frame[300:312, 830:842] += 1
                         ripple.return_value = t <= 1.8 or case == "lingering" or (case == "new_ring" and t == 3.3)
                         if t == 2.1:
@@ -1687,7 +1726,7 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
                             break
                     self.assertEqual(escaped, case != "new_ring")
                     if escaped:
-                        self.assertEqual(t, 3.8 if flick else 3.7)
+                        self.assertEqual(t, final_flick if flick else final_non_flick)
 
     def test_early_contact_before_two_seconds_or_overlapping_splash(self) -> None:
         center = (850, 350)
@@ -1763,17 +1802,22 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
         for gold in (False, True):
             with self.subTest(gold=gold):
                 check, reset = ilf._make_inland_escape_checker(lambda _: [far], (850, 350), flick=True, gold_target=gold)
-                self.assertFalse(check(frame, 2.7, 0.0))
-                for t in (3.1, 3.5, 3.9):
+                # 首次在 ESCAPE_CHECK_AFTER_S(3.5s) 后记录第 1 次，之后重复帧均不计数
+                self.assertFalse(check(frame, 3.6, 0.0))
+                for t in (4.0, 4.4, 4.8):
                     self.assertFalse(check(frame.copy(), t, 0.0))
-                for tick in range(2 + int(gold)):
+                remaining = (ilf.ESCAPE_MISS_STREAK + int(gold)) - 1
+                last_t = 5.2
+                for tick in range(remaining):
                     frame[300:310, 830:840] += 1
-                    self.assertFalse(check(frame, 4.4 + tick * 0.4, 0.0))
-                self.assertFalse(check(frame, 5.4, 0.0))
+                    last_t = round(5.2 + tick * 0.4, 2)
+                    self.assertFalse(check(frame, last_t, 0.0))
+                # 重复帧不触发确认，下一新帧触发脱钩返回 True
+                self.assertFalse(check(frame, round(last_t + 0.05, 2), 0.0))
                 frame[300:310, 830:840] += 1
-                self.assertTrue(check(frame, 5.45, 0.0))
+                self.assertTrue(check(frame, round(last_t + 0.10, 2), 0.0))
                 reset()
-                self.assertFalse(check(frame, 6.0, 0.0))
+                self.assertFalse(check(frame, round(last_t + 0.60, 2), 0.0))
 
     def test_flick_recheck_only_accepts_weak_shadow_near_bobber(self) -> None:
         from dataclasses import replace
@@ -1808,13 +1852,14 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
                         conf_fish=ilf.ESCAPE_WEAK_RECHECK_CONF_FISH,
                     ),
                 )
-                for t in (1.1, 1.5, 2.7, 3.1, 3.5):
+                pre_ticks = [1.1, 1.5] + [round(3.6 + i * 0.4, 2) for i in range(ilf.ESCAPE_MISS_STREAK)]
+                for t in pre_ticks:
                     frame[300:310, 830:840] += 1
                     self.assertFalse(check(frame, t, 0.0))
                 self.assertEqual(bobber.call_count, 2)
                 weak.assert_not_called()
                 frame[300:310, 830:840] += 1
-                self.assertEqual(check(frame, 3.56, 0.0), dx == 180)
+                self.assertEqual(check(frame, round(pre_ticks[-1] + 0.06, 2), 0.0), dx == 180)
                 self.assertEqual(weak.call_count, 1)
                 self.assertEqual(weak.call_args.kwargs.get("conf_fish"), ilf.ESCAPE_WEAK_RECHECK_CONF_FISH)
                 self.assertIs(weak.call_args.kwargs.get("mask_route_line"), False)
@@ -1927,38 +1972,35 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
         frame = np.zeros((720, 1280, 3), dtype=np.uint8)
         drop_xy = (850, 400)
 
-        # 1. Fish visibly grazed and swimming away (144px -> 150px -> 157px) triggers fast escape (~3.3s).
+        # 1. 鱼影明显游离浮漂时，在 ESCAPE_CHECK_AFTER_S(3.5s) 后连续 ESCAPE_MISS_STREAK(8) 次触发脱钩。
         drifting_seq = iter([
-            [FishShadow(cx=992.0, cy=425.0, area_px=900, peak_contrast=75.0, box=(950, 400, 80, 50), dist_to_player=352.0, is_gold=False, source="ai_fish")],
-            [FishShadow(cx=980.0, cy=475.0, area_px=900, peak_contrast=75.0, box=(940, 450, 80, 50), dist_to_player=340.0, is_gold=False, source="ai_fish")],
-            [FishShadow(cx=955.0, cy=517.0, area_px=900, peak_contrast=75.0, box=(915, 492, 80, 50), dist_to_player=329.0, is_gold=False, source="ai_fish")],
+            [FishShadow(cx=992.0 - i * 4.0, cy=425.0 + i * 16.0, area_px=900, peak_contrast=75.0,
+                        box=(950, 400, 80, 50), dist_to_player=352.0, is_gold=False, source="ai_fish")]
+            for i in range(ilf.ESCAPE_MISS_STREAK)
         ])
         chk, _ = ilf._make_inland_escape_checker(lambda _f: next(drifting_seq), drop_xy)
-        self.assertFalse(chk(frame, 102.7, 100.0))
-        self.assertFalse(chk(frame, 103.1, 100.0))
-        self.assertTrue(chk(frame, 103.5, 100.0))
+        for i in range(ilf.ESCAPE_MISS_STREAK - 1):
+            self.assertFalse(chk(frame, 103.6 + i * 0.4, 100.0))
+        self.assertTrue(chk(frame, 103.6 + (ilf.ESCAPE_MISS_STREAK - 1) * 0.4, 100.0))
 
-        # 2. Fish actively swimming closer toward bobber (155px -> 130px -> 105px) must NOT falsely escape.
+        # 2. 鱼影主动朝浮漂游近时不应误判脱钩。
         approaching_seq = iter([
             [FishShadow(cx=1005.0, cy=400.0, area_px=900, peak_contrast=75.0, box=(965, 375, 80, 50), dist_to_player=365.0, is_gold=False, source="ai_fish")],
             [FishShadow(cx=980.0, cy=400.0, area_px=900, peak_contrast=75.0, box=(940, 375, 80, 50), dist_to_player=340.0, is_gold=False, source="ai_fish")],
             [FishShadow(cx=955.0, cy=400.0, area_px=900, peak_contrast=75.0, box=(915, 375, 80, 50), dist_to_player=315.0, is_gold=False, source="ai_fish")],
         ])
         chk2, _ = ilf._make_inland_escape_checker(lambda _f: next(approaching_seq), drop_xy)
-        self.assertFalse(chk2(frame, 102.7, 100.0))
-        self.assertFalse(chk2(frame, 103.1, 100.0))
-        self.assertFalse(chk2(frame, 103.5, 100.0))
+        self.assertFalse(chk2(frame, 103.6, 100.0))
+        self.assertFalse(chk2(frame, 104.0, 100.0))
+        self.assertFalse(chk2(frame, 104.4, 100.0))
 
-        # 3. Empty detection frame respects extended grace period (11.5s + 5 streaks) so biting fish aren't yanked early,
-        #    and skips empty retraction completely if water segmentation collapsed.
+        # 3. 空检测遵循延长宽限（20.0s + 连续 10 次），且水面分割崩塌时不提前收竿。
         chk3, _ = ilf._make_inland_escape_checker(lambda _f: [], drop_xy)
         self.assertFalse(chk3(frame, 105.5, 100.0))
-        self.assertFalse(chk3(frame, 110.0, 100.0))
-        self.assertFalse(chk3(frame, 111.6, 100.0))
-        self.assertFalse(chk3(frame, 112.0, 100.0))
-        self.assertFalse(chk3(frame, 112.4, 100.0))
-        self.assertFalse(chk3(frame, 112.8, 100.0))
-        self.assertTrue(chk3(frame, 113.2, 100.0))
+        self.assertFalse(chk3(frame, 118.0, 100.0))
+        for i in range(ilf.ESCAPE_EMPTY_MISS_STREAK - 1):
+            self.assertFalse(chk3(frame, 120.1 + i * 0.4, 100.0))
+        self.assertTrue(chk3(frame, 120.1 + (ilf.ESCAPE_EMPTY_MISS_STREAK - 1) * 0.4, 100.0))
 
         collapsed_seg = InlandSegResult(
             white_line_mask=np.zeros((720, 1280), dtype=np.uint8),
@@ -1972,8 +2014,8 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
             segment_frame=lambda _f: collapsed_seg,
             detect_fish_with_water=lambda _f, _w: [],
         )
-        for t in (112.0, 112.5, 113.0, 113.5, 114.0, 114.5):
-            self.assertFalse(chk_col(frame, t, 100.0))
+        for i in range(ilf.ESCAPE_EMPTY_MISS_STREAK + 2):
+            self.assertFalse(chk_col(frame, 120.5 + i * 0.5, 100.0))
 
         # 4. Bogus drifted drop_xy on top of a far fish is overridden by the real floating bobber in water_mask,
         #    while a pinkish sleeve cuff sitting on the shore edge (water only on one side) is rejected.
@@ -2007,19 +2049,19 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
             detect_fish_with_water=lambda _f, _w: far_fish,
         )
         # Check 1 records pending bobber (still on drop_xy); Check 2 confirms static bobber -> switches to (748, 332);
-        # Checks 2, 3, 4 see far_fish 382px away from real bobber -> triggers escape!
-        self.assertFalse(chk_bob(bobber_frame, 102.7, 100.0))
-        self.assertFalse(chk_bob(bobber_frame, 103.1, 100.0))
-        self.assertFalse(chk_bob(bobber_frame, 103.5, 100.0))
-        self.assertTrue(chk_bob(bobber_frame, 103.9, 100.0))
+        # 随后连续 ESCAPE_MISS_STREAK(8) 次看到远鱼距真实浮漂 382px -> 触发脱钩！
+        self.assertFalse(chk_bob(bobber_frame, 103.6, 100.0))
+        for i in range(ilf.ESCAPE_MISS_STREAK - 1):
+            self.assertFalse(chk_bob(bobber_frame, 104.0 + i * 0.4, 100.0))
+        self.assertTrue(chk_bob(bobber_frame, 104.0 + (ilf.ESCAPE_MISS_STREAK - 1) * 0.4, 100.0))
 
         # 5. Stale fish lingering at 90px away retracts after ESCAPE_STALE_CHECK_AFTER_S (7.5s).
         lingering = [FishShadow(cx=940.0, cy=400.0, area_px=900, peak_contrast=75.0, box=(910, 380, 60, 40), dist_to_player=300.0, is_gold=False, source="ai_fish")]
         chk_stale, _ = ilf._make_inland_escape_checker(lambda _f: lingering, drop_xy)
-        self.assertFalse(chk_stale(frame, 103.0, 100.0))
-        self.assertFalse(chk_stale(frame, 107.6, 100.0))
-        self.assertFalse(chk_stale(frame, 108.0, 100.0))
-        self.assertTrue(chk_stale(frame, 108.4, 100.0))
+        self.assertFalse(chk_stale(frame, 104.0, 100.0))
+        for i in range(ilf.ESCAPE_MISS_STREAK - 1):
+            self.assertFalse(chk_stale(frame, 107.6 + i * 0.4, 100.0))
+        self.assertTrue(chk_stale(frame, 107.6 + (ilf.ESCAPE_MISS_STREAK - 1) * 0.4, 100.0))
 
         # 6. End-to-end: CastEscaped triggers an immediate recast and catches on the 2nd cast.
         cells = {(0, y): "path" for y in range(0, -5, -1)}
@@ -3916,6 +3958,398 @@ class InlandPatrolOscillationRegressionTests(unittest.TestCase):
             )
             self.assertEqual(st, "ok")
             self.assertEqual(find_calls, 2)
+
+
+class InlandPondPatchRegressionTests(unittest.TestCase):
+    """覆盖鱼塘白线增强、鱼影细切片召回与巡逻容错优化的离线回归测试。"""
+
+    def setUp(self) -> None:
+        from maapetit.agent.inland_fishing_vision import clear_inland_vision_caches
+
+        clear_inland_vision_caches()
+
+    def tearDown(self) -> None:
+        from maapetit.agent.inland_fishing_vision import clear_inland_vision_caches
+
+        clear_inland_vision_caches()
+
+    def test_road_centre_line_teal_water_and_wall_rim_filter(self) -> None:
+        from maapetit.agent.inland_pond_vision import (
+            drop_giant_blobs,
+            drop_grass_bordered_white_line,
+            enhance_inland_pond_masks,
+            line_is_usable,
+            road_centre_line_mask,
+            teal_water_mask,
+        )
+
+        # 1. 构造雪原米黄石板路（中亮低饱和）+ 淡蓝白线 + 左侧青蓝水面
+        frame = np.full((720, 1280, 3), (40, 40, 40), dtype=np.uint8)
+        # 左侧青蓝色水面（HSV H≈98, S≈180, V≈140）
+        frame[120:640, 80:460] = (140, 120, 40)
+        # 右侧米黄石板路（BGR: B=150, G=165, R=160 -> bd=-10, V=165, S≈23）
+        frame[60:680, 620:840] = (150, 165, 160)
+        # 路面正中的淡蓝白线（BGR: B=248, G=238, R=224 -> V=248, bd=24）
+        frame[80:660, 720:736] = (248, 238, 224)
+
+        line_m = road_centre_line_mask(frame)
+        self.assertTrue(line_is_usable(line_m))
+        self.assertGreater(int(np.count_nonzero(line_m[120:620, 718:738])), 4000)
+
+        water_m = teal_water_mask(frame)
+        self.assertGreater(int(np.count_nonzero(water_m[150:600, 120:420])), 100000)
+
+        # 2. 低水面掩膜下 enhance_inland_pond_masks 自动补齐青蓝水面并叠加雪原白线
+        empty_u8 = np.zeros((720, 1280), dtype=np.uint8)
+        out_line, out_water = enhance_inland_pond_masks(
+            frame,
+            empty_u8,
+            empty_u8,
+            refine_white_line_cv=True,
+            pond_line_fallback=True,
+            drop_wall_rim=False,
+        )
+        self.assertGreater(int(np.count_nonzero(out_water)), 100000)
+        self.assertGreater(int(np.count_nonzero(out_line)), 4000)
+
+        # 3. 墙沿过滤：保留暗路面包围的真白线，丢弃紧邻绿草和高亮墙沿的伪白线
+        wall_frame = np.full((360, 640, 3), (75, 80, 85), dtype=np.uint8)  # 暗色路面 V=85
+        # 绿草包围区域（H≈60, S≈180）
+        wall_frame[40:140, 380:560] = (45, 150, 45)
+        # 高亮石台/墙沿区域（V=180 > 135）
+        wall_frame[200:300, 380:560] = (175, 180, 180)
+        raw_line = np.zeros((360, 640), dtype=np.uint8)
+        raw_line[60:260, 120:132] = 255  # 真白线（暗路面包围）
+        raw_line[70:110, 430:510] = 255  # 绿草旁伪白线
+        raw_line[230:270, 430:510] = 255  # 高亮墙沿伪白线
+        cleaned = drop_grass_bordered_white_line(raw_line, wall_frame)
+        self.assertGreater(int(np.count_nonzero(cleaned[60:260, 120:132])), 1500)
+        self.assertEqual(int(np.count_nonzero(cleaned[70:110, 430:510])), 0)
+        self.assertEqual(int(np.count_nonzero(cleaned[230:270, 430:510])), 0)
+
+        # 4. 超大连通块（>10% 画面）被 drop_giant_blobs 剔除
+        giant = np.zeros((360, 640), dtype=np.uint8)
+        giant[0:180, 0:200] = 255  # 36000 / 230400 ≈ 15.6%
+        giant[220:320, 400:410] = 255  # 1000 px 保留
+        pruned = drop_giant_blobs(giant, max_ratio=0.10)
+        self.assertEqual(int(np.count_nonzero(pruned[0:180, 0:200])), 0)
+        self.assertEqual(int(np.count_nonzero(pruned[220:320, 400:410])), 1000)
+
+    def test_blue_verify_center_refine_fine_tiles_and_caches(self) -> None:
+        from maapetit.agent.coastal_ai import FishDetectorAI
+        from maapetit.agent import inland_fishing_vision as ifv
+        from maapetit.agent.inland_pond_vision import filter_and_refine_inland_detections
+
+        # 1. 蓝移重心精修与低分焦散过滤
+        frame = np.full((720, 1280, 3), (120, 110, 80), dtype=np.uint8)
+        # 在框 (300, 300, 80, 60) 右下角画蓝移鱼影（BGR: B=210, G=110, R=30 -> H≈103, S≈218）
+        frame[335:355, 345:375] = (210, 110, 30)
+        blue_fish = FishDetection(
+            cx=340.0, cy=330.0, box=(300, 300, 80, 60), area_px=2640,
+            confidence=0.32, is_gold=False, dist_to_player=316.0,
+        )
+        # 焦散伪检（无蓝移且低分 < 0.45）
+        caustic_fp = FishDetection(
+            cx=520.0, cy=330.0, box=(490, 310, 60, 40), area_px=1320,
+            confidence=0.31, is_gold=False, dist_to_player=160.0,
+        )
+        refined = filter_and_refine_inland_detections(frame, [blue_fish, caustic_fp], player_xy=(640.0, 420.0))
+        self.assertEqual(len(refined), 1)
+        self.assertGreater(refined[0].cx, 355.0)
+        self.assertGreater(refined[0].cy, 340.0)
+
+        # 2. 整帧无命中时触发细切片 CLAHE 补扫并召回蓝移阴影鱼
+        water = np.zeros((720, 1280), dtype=np.uint8)
+        water[240:480, 260:520] = 255
+        tile_frame = np.full((720, 1280, 3), (90, 85, 65), dtype=np.uint8)
+        # 在离角色最近的一片水域中绘制蓝移鱼影区域，确保切片偏移回全帧后通过蓝移验证
+        tile_frame[260:470, 280:500] = (215, 115, 30)
+
+        class _TileOnlyFishAI(FishDetectorAI):
+            def __init__(self) -> None:
+                self.calls: list[tuple[int, int, float]] = []
+
+            def detect(self, bgr: np.ndarray, **kwargs: object) -> list[FishDetection]:
+                h, w = bgr.shape[:2]
+                cf = float(kwargs.get("conf_fish", 0.27))  # type: ignore[arg-type]
+                self.calls.append((w, h, cf))
+                if w >= 600:
+                    return []  # 整帧漏检
+                # 小片放大后命中相对坐标
+                return [
+                    FishDetection(
+                        cx=120.0, cy=90.0, box=(100, 75, 40, 30), area_px=660,
+                        confidence=0.28, is_gold=False, dist_to_player=100.0,
+                    )
+                ]
+
+        fake_tile_ai = _TileOnlyFishAI()
+        with patch.object(ifv, "get_fish_detector", return_value=fake_tile_ai):
+            hits = detect_inland_fish_shadows(tile_frame, water_mask=water, use_inland_seg=False)
+        self.assertEqual(len(fake_tile_ai.calls), 2)
+        self.assertLessEqual(fake_tile_ai.calls[1][0], 280)
+        self.assertLessEqual(fake_tile_ai.calls[1][2], 0.15)
+        self.assertEqual(len(hits), 1)
+
+        # 3. 水面掩膜内容指纹缓存：同画面复用，画面内容变化立即失效
+        seg_calls = 0
+
+        class _CountingSeg:
+            def segment(self, _bgr: np.ndarray, **_kw: object) -> InlandSegResult:
+                nonlocal seg_calls
+                seg_calls += 1
+                return InlandSegResult(
+                    white_line_mask=np.zeros((720, 1280), dtype=np.uint8),
+                    water_mask=water,
+                    white_line_px=0,
+                    water_px=int(np.count_nonzero(water)),
+                )
+
+        seg_stub = _CountingSeg()
+        f1 = np.full((720, 1280, 3), (60, 60, 60), dtype=np.uint8)
+        f2 = f1.copy()
+        f2[0, 0] = (200, 200, 200)  # 采样点 (0, 0) 变更 -> 指纹立刻失效
+        self.assertIsNotNone(ifv._segment_inland_water_cached(f1, seg_stub))  # type: ignore[arg-type]
+        self.assertIsNotNone(ifv._segment_inland_water_cached(f1, seg_stub))  # type: ignore[arg-type]
+        self.assertEqual(seg_calls, 1)
+        self.assertIsNotNone(ifv._segment_inland_water_cached(f2, seg_stub))  # type: ignore[arg-type]
+        self.assertEqual(seg_calls, 2)
+
+        # 4. 夜间暗水补检最小间隔 0.50s 降频
+        mono = [100.0]
+        with patch.object(ifv.time, "monotonic", side_effect=lambda: mono[0]):
+            self.assertTrue(ifv._should_run_dim_night_pass())
+            mono[0] = 100.2
+            self.assertFalse(ifv._should_run_dim_night_pass())
+            mono[0] = 100.6
+            self.assertTrue(ifv._should_run_dim_night_pass())
+
+    def test_sprint_hysteresis_guide_plan_corner_scan_airwall_and_peek(self) -> None:
+        from maapetit.agent.inland_pond_vision import guide_plan_back_to_line
+
+        # 1. 奔跑放宽：无需连续 3 个直道 tick 即可起跑
+        mild_straight = LineContour2DPlan(
+            found=True, at_dead_end=False, bearing_deg=12.0, preview_bearing_deg=18.0,
+            dist_to_line_px=70.0, reach_px=175.0, rear_px=800, mask_px=5000,
+        )
+        self.assertTrue(should_white_line_sprint(walking=True, plan=mild_straight, straight_ticks=0))
+
+        # 2. 近鱼迟滞刹车：<=240px 刹车，>240 但 <=288 维持刹车，>288 释放，超过 TTL(0.90s) 自动释放
+        patrol = ilf._ContinuousLinePatrol()
+        patrol.note_fish_distance(320.0, now=10.0)
+        self.assertFalse(patrol.is_fish_near_for_sprint(10.1))
+        patrol.note_fish_distance(220.0, now=10.2)
+        self.assertTrue(patrol.is_fish_near_for_sprint(10.3))
+        patrol.note_fish_distance(260.0, now=10.4)
+        self.assertTrue(patrol.is_fish_near_for_sprint(10.5))
+        patrol.note_fish_distance(300.0, now=10.6)
+        self.assertFalse(patrol.is_fish_near_for_sprint(10.7))
+        patrol.note_fish_distance(200.0, now=10.8)
+        self.assertTrue(patrol.is_fish_near_for_sprint(10.9))
+        self.assertFalse(patrol.is_fish_near_for_sprint(12.0))
+
+        # 3. 回线引导：found=False 且白线在侧方 260px 处时返回朝向白线的引导规划
+        line_mask = np.zeros((720, 1280), dtype=np.uint8)
+        line_mask[240:480, 900:920] = 255
+        lost = LineContour2DPlan(found=False, at_dead_end=True)
+        guided, g_ticks = guide_plan_back_to_line(
+            np.zeros((720, 1280, 3), dtype=np.uint8),
+            lost,
+            seg_mask=line_mask,
+            guide_ticks=0,
+        )
+        self.assertTrue(guided.found)
+        self.assertFalse(guided.at_dead_end)
+        self.assertGreater(guided.bearing_deg, 20.0)
+        self.assertEqual(g_ticks, 1)
+
+        # 4. 死端 90° 直角弯扫描：确认死端后向右转 90° 找到接续白线，不触发掉头/结束
+        frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+        cam_dx: list[int] = []
+        yaw_acc = [0]
+
+        def _cam(_c: object, dx: int, _dy: int = 0) -> None:
+            cam_dx.append(int(dx))
+            yaw_acc[0] += int(dx)
+
+        def _corner_plan(_img: np.ndarray) -> LineContour2DPlan:
+            if yaw_acc[0] >= 1500:
+                return LineContour2DPlan(
+                    found=True, at_dead_end=False, bearing_deg=8.0, preview_bearing_deg=8.0,
+                    dist_to_line_px=10.0, reach_px=260.0, rear_px=800, mask_px=6000,
+                )
+            return LineContour2DPlan(found=True, at_dead_end=True)
+
+        rt = _PopupReplayRuntime(lambda: frame, lambda **_kw: [])
+        adapter = _PopupAdapterStub()
+        patrol_c = ilf._ContinuousLinePatrol(
+            plan_fn=_corner_plan,
+            camera_move_fn=_cam,
+            dead_end_confirm_ticks=1,
+            enable_dead_end_corner_scan=True,
+        )
+        st, _ = patrol_c.step(
+            rt,  # type: ignore[arg-type]
+            adapter,  # type: ignore[arg-type]
+            frame,
+            LineContour2DPlan(found=True, at_dead_end=True),
+            now=1.0,
+            align_camera=True,
+            loop_at_end=False,
+            has_fish_candidate=False,
+            enable_sprint=False,
+        )
+        self.assertEqual(st, "pivoted")
+        self.assertEqual(cam_dx, [ilf.DEAD_END_CORNER_SCAN_DX])
+
+        # 5. 丢线撞墙搜索兜底：顶墙（帧差 < 3.0）触发 +70 轻转贴墙滑；一直空走超过 12s 收敛为 line_lost
+        cam_rec: list[int] = []
+        patrol_r = ilf._ContinuousLinePatrol(
+            camera_move_fn=lambda _c, dx, _dy=0: cam_rec.append(int(dx)),
+            enable_airwall_line_recovery=True,
+        )
+        patrol_r.missing_ticks = ilf.MAX_MISSING_LINE_TICKS + 1
+        st_wall, _ = patrol_r.step(
+            rt,  # type: ignore[arg-type]
+            adapter,  # type: ignore[arg-type]
+            frame,
+            LineContour2DPlan(found=False, at_dead_end=False),
+            now=10.0,
+            align_camera=True,
+            loop_at_end=True,
+            has_fish_candidate=False,
+            enable_sprint=False,
+        )
+        self.assertEqual(st_wall, "moved")
+        self.assertIn(70, cam_rec)
+
+        # 未撞墙空走超时 12s -> 结束为 line_lost
+        patrol_r2 = ilf._ContinuousLinePatrol(enable_airwall_line_recovery=True)
+        patrol_r2.missing_ticks = ilf.MAX_MISSING_LINE_TICKS + 1
+        patrol_r2._airwall_rec_start_at = 0.0
+        patrol_r2._airwall_rec_hit_wall = False
+        st_timeout, _ = patrol_r2.step(
+            rt,  # type: ignore[arg-type]
+            adapter,  # type: ignore[arg-type]
+            frame,
+            LineContour2DPlan(found=False, at_dead_end=False),
+            now=13.0,
+            align_camera=True,
+            loop_at_end=True,
+            has_fish_candidate=False,
+            enable_sprint=False,
+        )
+        self.assertEqual(st_timeout, "line_lost")
+
+        # 6. 周期顿足观察：直道巡逻满 3.0s 触发 +45 / -90 / +45 扫视（净转角 0）
+        cam_peek: list[int] = []
+        patrol_p = ilf._ContinuousLinePatrol(
+            camera_move_fn=lambda _c, dx, _dy=0: cam_peek.append(int(dx)),
+            enable_periodic_peek=True,
+        )
+        straight_p = LineContour2DPlan(
+            found=True, at_dead_end=False, bearing_deg=1.0, preview_bearing_deg=1.0,
+            dist_to_line_px=8.0, reach_px=320.0, rear_px=1200, mask_px=12000,
+        )
+        st1, _ = patrol_p.step(
+            rt,  # type: ignore[arg-type]
+            adapter,  # type: ignore[arg-type]
+            frame,
+            straight_p,
+            now=10.0,
+            align_camera=True,
+            loop_at_end=True,
+            has_fish_candidate=False,
+            enable_sprint=False,
+        )
+        self.assertEqual(st1, "moved")
+        self.assertEqual(cam_peek, [])
+        st2, _ = patrol_p.step(
+            rt,  # type: ignore[arg-type]
+            adapter,  # type: ignore[arg-type]
+            frame,
+            straight_p,
+            now=13.2,
+            align_camera=True,
+            loop_at_end=True,
+            has_fish_candidate=False,
+            enable_sprint=False,
+        )
+        self.assertEqual(st2, "pivoted")
+        self.assertEqual(cam_peek, [45, -90, 45])
+        self.assertEqual(sum(cam_peek), 0)
+
+    def test_guard_patrol_frame_throttles_when_healthy_and_runs_immediately_on_alert(self) -> None:
+        idle_frame = np.full((720, 1280, 3), 120, dtype=np.uint8)
+        rt = _PopupReplayRuntime(lambda: idle_frame, lambda **_kw: [])
+        patrol = ilf._ContinuousLinePatrol()
+        vision = _PopupVisionStub(idle_frames={id(idle_frame)})
+        counters = ilf._SessionCounters()
+        state = ilf._PatrolPopupState()
+        detect_calls = 0
+
+        class _CountingDialogue:
+            def detect(self, _f: np.ndarray) -> None:
+                nonlocal detect_calls
+                detect_calls += 1
+                return None
+
+        mono = [50.0]
+        with patch.object(ilf.task_time, "monotonic", side_effect=lambda: mono[0]):
+            st1, _ = ilf._guard_patrol_frame(
+                rt,  # type: ignore[arg-type]
+                _PopupAdapterStub(),  # type: ignore[arg-type]
+                patrol,
+                idle_frame,
+                f_vision=vision,  # type: ignore[arg-type]
+                fd_vision=_DummyFoodVision(),  # type: ignore[arg-type]
+                detector=_CountingDialogue(),  # type: ignore[arg-type]
+                net_guard=_DummyNetworkGuard(),  # type: ignore[arg-type]
+                counters=counters,
+                skip_zones=[],
+                auto_eat=False,
+                popup_state=state,
+            )
+            self.assertEqual(st1, "ok")
+            self.assertEqual(detect_calls, 1)
+
+            # 0.20s < 0.45s 且健康 -> 跳过重复检查
+            mono[0] = 50.20
+            st2, _ = ilf._guard_patrol_frame(
+                rt,  # type: ignore[arg-type]
+                _PopupAdapterStub(),  # type: ignore[arg-type]
+                patrol,
+                idle_frame,
+                f_vision=vision,  # type: ignore[arg-type]
+                fd_vision=_DummyFoodVision(),  # type: ignore[arg-type]
+                detector=_CountingDialogue(),  # type: ignore[arg-type]
+                net_guard=_DummyNetworkGuard(),  # type: ignore[arg-type]
+                counters=counters,
+                skip_zones=[],
+                auto_eat=False,
+                popup_state=state,
+            )
+            self.assertEqual(st2, "ok")
+            self.assertEqual(detect_calls, 1)
+
+            # 0.50s >= 0.45s -> 恢复执行
+            mono[0] = 50.50
+            st3, _ = ilf._guard_patrol_frame(
+                rt,  # type: ignore[arg-type]
+                _PopupAdapterStub(),  # type: ignore[arg-type]
+                patrol,
+                idle_frame,
+                f_vision=vision,  # type: ignore[arg-type]
+                fd_vision=_DummyFoodVision(),  # type: ignore[arg-type]
+                detector=_CountingDialogue(),  # type: ignore[arg-type]
+                net_guard=_DummyNetworkGuard(),  # type: ignore[arg-type]
+                counters=counters,
+                skip_zones=[],
+                auto_eat=False,
+                popup_state=state,
+            )
+            self.assertEqual(st3, "ok")
+            self.assertEqual(detect_calls, 2)
 
 
 if __name__ == "__main__":

@@ -23,6 +23,7 @@ import numpy as np
 from maapetit.agent.coastal_ai import _OnnxNet, _infer_net, _load_onnx_net, _net_backend_name
 from maapetit.agent.daily.runtime import RESOURCE
 from maapetit.agent.img_types import Frame, MaskBool
+from maapetit.agent.inland_pond_vision import enhance_inland_pond_masks
 from maapetit.agent.ort_ctypes import OrtCtypesSession
 from maapetit.agent.tree_chopping_vision import build_player_sprite_mask
 
@@ -381,6 +382,8 @@ class InlandSegmenterAI:
         water_thr: float = 0.50,
         soil_thr: float = 0.45,
         refine_white_line_cv: bool = True,
+        pond_line_fallback: bool = False,
+        drop_wall_rim: bool = False,
     ) -> InlandSegResult | None:
         if self._net is None or bgr.size == 0:
             return None
@@ -437,6 +440,20 @@ class InlandSegmenterAI:
                 if int(np.count_nonzero(wl_cv)) > 0:
                     wl_full = cv2.bitwise_or(wl_full, wl_cv)
                     wl_full[wa_full > 0] = 0
+        if (pond_line_fallback or drop_wall_rim) and bgr.ndim == 3:
+            # 鱼塘场景可选增强：低水面青蓝兜底、雪原石板路白线补全与对岸墙沿亮边过滤，保留 4 类 soil_mask
+            wl_full, wa_full = enhance_inland_pond_masks(
+                bgr,
+                wl_full,
+                wa_full,
+                refine_white_line_cv=refine_white_line_cv,
+                pond_line_fallback=pond_line_fallback,
+                drop_wall_rim=drop_wall_rim,
+            )
+            if soil_full is not None:
+                soil_full = soil_full.copy()
+                soil_full[wa_full > 0] = 0
+                soil_px = int(np.count_nonzero(soil_full))
         return InlandSegResult(
             white_line_mask=wl_full,
             water_mask=wa_full,

@@ -14,11 +14,13 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
 import math
+import threading
+import time
 
 import cv2
 import numpy as np
 
-from maapetit.agent.coastal_ai import get_fish_detector
+from maapetit.agent.coastal_ai import FishDetectorAI, get_fish_detector
 from maapetit.agent.coastal_vision import (
     PLAYER_SCREEN_CENTER,
     FishShadow,
@@ -28,6 +30,13 @@ from maapetit.agent.coastal_vision import (
 )
 from maapetit.agent.img_types import Frame
 from maapetit.agent.inland_ai import InlandSegmenterAI, get_inland_segmenter
+from maapetit.agent.inland_pond_vision import (
+    clear_pond_vision_caches,
+    detect_inland_fine_tiles,
+    filter_and_refine_inland_detections,
+    frame_content_key,
+    merge_tile_detections,
+)
 from maapetit.agent.tree_chopping_line import detect_route_line
 from maapetit.agent.tree_chopping_vision import PLAYER_TILE_CENTER_XY, build_player_sprite_mask
 
@@ -41,18 +50,24 @@ INLAND_LOWER_READY_MIN_Y: float = 430.0
 INLAND_LOWER_READY_MAX_DIST_PX: float = 520.0
 INLAND_BOTTOM_FIRST_Y_WEIGHT: float = 1.5
 
-INLAND_AI_CONF_FISH: float = 0.35
+INLAND_AI_CONF_FISH: float = 0.27
 INLAND_AI_CONF_GOLD: float = 0.36
 INLAND_AI_ESCAPE_CONF_FISH: float = 0.22
-INLAND_WATER_MAX_DIST_PX: float = 28.0
+INLAND_WATER_MAX_DIST_PX: float = 44.0
 INLAND_LAND_BARRIER_MAX_SPAN_PX: float = 180.0
 _BARRIER_RAY_SAMPLES: int = 32
 
-SKIP_ZONE_RADIUS_PX: float = 110.0
+SKIP_ZONE_RADIUS_PX: float = 50.0
 SKIP_ZONE_TTL_S: float = 14.0
-SKIP_ZONE_OUT_OF_RANGE_TTL_S: float = 8.0
+SKIP_ZONE_OUT_OF_RANGE_TTL_S: float = 2.5
 AHEAD_CANCEL_HALF_W_PX: float = 90.0
 AHEAD_CANCEL_MAX_Y_PX: float = 380.0
+
+# 水面掩膜/排除掩膜按画面内容指纹缓存，避免同帧或镜头未动时重复分割与重建掩膜
+WATER_MASK_CACHE_TTL_S: float = 0.60
+EXCLUSION_MASK_CACHE_TTL_S: float = 0.40
+# 夜间纯暗水补检降频，避免高耗时零命中二次推理拖慢巡逻节拍
+NIGHT_LIGHTING_PASS_MIN_GAP_S: float = 0.50
 
 # 浮漂周围水波纹：亮白色环带（低饱和、高亮度）落在浮漂外侧的窄环内。
 _RIPPLE_INNER_RADIUS_PX: float = 14.0
@@ -62,6 +77,33 @@ _RIPPLE_WHITE_V_MIN: int = 140
 _RIPPLE_MIN_RATIO: float = 0.11
 
 SkipZone = tuple[float, float, float]  # (cx, cy, expire_at_monotonic)
+
+_vision_cache_lock = threading.Lock()
+_water_cache_key: tuple[tuple[int, int, int], int] | None = None
+_water_cache_mask: Frame | None = None
+_water_cache_at: float = -999.0
+_excl_cache_key: tuple[tuple[int, int, int], tuple[float, float], bool, tuple[int, int, int]] | None = None
+_excl_cache_mask: Frame | None = None
+_excl_cache_at: float = -999.0
+_last_night_pass_at: float = -999.0
+_tile_scan_cursor: int = 0
+
+
+def clear_inland_vision_caches() -> None:
+    """清空鱼塘视觉缓存与切片轮转状态（便于单元测试隔离）。"""
+    global _water_cache_key, _water_cache_mask, _water_cache_at
+    global _excl_cache_key, _excl_cache_mask, _excl_cache_at
+    global _last_night_pass_at, _tile_scan_cursor
+    with _vision_cache_lock:
+        _water_cache_key = None
+        _water_cache_mask = None
+        _water_cache_at = -999.0
+        _excl_cache_key = None
+        _excl_cache_mask = None
+        _excl_cache_at = -999.0
+        _last_night_pass_at = -999.0
+        _tile_scan_cursor = 0
+    clear_pond_vision_caches()
 
 
 def _build_inland_exclusion_mask(
@@ -77,6 +119,22 @@ def _build_inland_exclusion_mask(
     detection so white aiming reticles, bobber ripples, and cast fishing lines over the pond
     never blind fish shadow detection.
     """
+    global _excl_cache_key, _excl_cache_mask, _excl_cache_at
+    now = time.monotonic()
+    cache_key = (
+        frame_content_key(bgr),
+        (float(player_xy[0]), float(player_xy[1])),
+        bool(mask_route_line),
+        frame_content_key(water_mask),
+    )
+    with _vision_cache_lock:
+        if (
+            _excl_cache_mask is not None
+            and _excl_cache_key == cache_key
+            and (now - _excl_cache_at) < EXCLUSION_MASK_CACHE_TTL_S
+        ):
+            return _excl_cache_mask
+
     h, w = bgr.shape[:2]
     mask = _fish_hud_mask(bgr).copy()
     mask[build_player_sprite_mask(h, w) > 0] = 255
@@ -103,6 +161,10 @@ def _build_inland_exclusion_mask(
             if wm is not None:
                 road_strip[wm > 0] = 0
             mask[road_strip > 0] = 255
+    with _vision_cache_lock:
+        _excl_cache_key = cache_key
+        _excl_cache_mask = mask
+        _excl_cache_at = time.monotonic()
     return mask
 
 
@@ -142,6 +204,48 @@ def _normalize_water_for_fish_det(bgr: Frame, *, is_warm_sunset: bool) -> Frame:
     return np.clip(f * 1.42 + 14.0, 0.0, 255.0).astype(np.uint8)
 
 
+def _segment_inland_water_cached(bgr: Frame, seg: InlandSegmenterAI) -> Frame | None:
+    """按内容指纹 TTL 缓存鱼塘水面掩膜，避免同帧或静态镜头反复跑语义分割。"""
+    global _water_cache_key, _water_cache_mask, _water_cache_at
+    now = time.monotonic()
+    key = (frame_content_key(bgr), id(seg))
+    with _vision_cache_lock:
+        if _water_cache_key == key and (now - _water_cache_at) < WATER_MASK_CACHE_TTL_S:
+            return _water_cache_mask
+
+    if isinstance(seg, InlandSegmenterAI):
+        seg_res = seg.segment(bgr, refine_white_line_cv=False, pond_line_fallback=True, drop_wall_rim=False)
+    else:
+        seg_res = seg.segment(bgr)
+    mask = seg_res.water_mask if (seg_res is not None and int(seg_res.water_px) >= 2000) else None
+    with _vision_cache_lock:
+        _water_cache_key = key
+        _water_cache_mask = mask
+        _water_cache_at = time.monotonic()
+    return mask
+
+
+def _should_run_dim_night_pass() -> bool:
+    """对纯暗水归一化二次检测执行最小间隔降频（>= 0.50s 一次）。"""
+    global _last_night_pass_at
+    now = time.monotonic()
+    with _vision_cache_lock:
+        if (now - _last_night_pass_at) < NIGHT_LIGHTING_PASS_MIN_GAP_S:
+            return False
+        _last_night_pass_at = now
+        return True
+
+
+def _has_castable_inland_detection(hits: Sequence[object]) -> bool:
+    """判断当前命中中是否至少有一条处于鱼塘可抛范围内。"""
+    for h in hits:
+        cy = float(getattr(h, "cy", 0.0))
+        dist = float(getattr(h, "dist_to_player", 1e9))
+        if cy >= INLAND_FISH_MIN_Y and dist <= INLAND_FISH_MAX_DIST_PX:
+            return True
+    return False
+
+
 def detect_inland_fish_shadows(
     bgr: Frame,
     *,
@@ -154,8 +258,11 @@ def detect_inland_fish_shadows(
     water_mask: Frame | None = None,
     use_inland_seg: bool = True,
     inland_segmenter: InlandSegmenterAI | None = None,
+    enable_fine_tiles: bool = True,
+    enable_blue_verify: bool = True,
 ) -> list[FishShadow]:
     """Detect fish shadows and gold-rimmed fish on an inland lake (using `inland_seg` water mask if present)."""
+    global _tile_scan_cursor
     fish_ai = get_fish_detector()
     if fish_ai is None or bgr.size == 0:
         return []
@@ -164,9 +271,7 @@ def detect_inland_fish_shadows(
     if eff_water is None and use_inland_seg:
         seg = inland_segmenter if inland_segmenter is not None else get_inland_segmenter()
         if seg is not None:
-            seg_res = seg.segment(bgr)
-            if seg_res is not None and seg_res.water_px >= 2500:
-                eff_water = seg_res.water_mask
+            eff_water = _segment_inland_water_cached(bgr, seg)
 
     hud_and_land = _build_inland_exclusion_mask(
         bgr,
@@ -192,7 +297,10 @@ def detect_inland_fish_shadows(
     )
 
     is_warm_sunset, is_dim_night = _classify_water_lighting(bgr, eff_water)
-    if eff_water is not None and (is_warm_sunset or is_dim_night):
+    run_lighting_pass = eff_water is not None and (
+        is_warm_sunset or (is_dim_night and _should_run_dim_night_pass())
+    )
+    if run_lighting_pass:
         norm_bgr = _normalize_water_for_fish_det(bgr, is_warm_sunset=is_warm_sunset)
         extra_hits = fish_ai.detect(
             norm_bgr,
@@ -216,6 +324,40 @@ def detect_inland_fish_shadows(
                 ai_hits.append(eh)
             elif eh.confidence > ai_hits[dup_idx].confidence:
                 ai_hits[dup_idx] = eh
+
+    # 对整帧结果做鱼身蓝移重心精修，并对低分非金鱼过滤焦散误检
+    if ai_hits and enable_blue_verify:
+        ai_hits = filter_and_refine_inland_detections(
+            bgr,
+            ai_hits,
+            player_xy=player_xy,
+            verify_blue=True,
+        )
+
+    # 整帧未命中任何可抛范围鱼影时，轮转补扫 1 片 280×168 CLAHE 水面小片召回阴影/小鱼
+    if (
+        enable_fine_tiles
+        and isinstance(fish_ai, FishDetectorAI)
+        and not _has_castable_inland_detection(ai_hits)
+    ):
+        with _vision_cache_lock:
+            cursor = _tile_scan_cursor
+        tile_hits, next_cursor = detect_inland_fine_tiles(
+            fish_ai,
+            bgr,
+            water_mask=eff_water,
+            hud_mask=hud_and_land,
+            exclude_xy=exclude_xy,
+            player_xy=player_xy,
+            conf_fish=conf_fish,
+            conf_gold=conf_gold,
+            max_water_dist_px=INLAND_WATER_MAX_DIST_PX if eff_water is not None else None,
+            cursor=cursor,
+        )
+        with _vision_cache_lock:
+            _tile_scan_cursor = next_cursor
+        if tile_hits:
+            ai_hits = merge_tile_detections(ai_hits, tile_hits)
 
     if not ai_hits:
         return []
@@ -370,7 +512,9 @@ def is_ready_to_cast_inland(fish: FishShadow, *, water_mask: Frame | None = None
 
 def inland_cancel_cooldown_s(cancel_reason: str | None) -> float:
     """Mandatory forward-patrol cooldown after a cancelled aim so the bot moves closer/past instead of retrying in place."""
-    if cancel_reason in ("out_of_range", "on_target_miss"):
+    if cancel_reason == "out_of_range":
+        return 0.5
+    if cancel_reason == "on_target_miss":
         return 2.2
     if cancel_reason in ("no_reticle", "target_lost"):
         return 1.4

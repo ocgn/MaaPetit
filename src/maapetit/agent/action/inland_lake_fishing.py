@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from collections import Counter, deque
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import math
 from pathlib import Path
 import statistics
@@ -134,6 +134,7 @@ from maapetit.agent.inland_fishing_vision import (
     is_ready_to_cast_inland,
     shift_skip_zones,
 )
+from maapetit.agent.inland_pond_vision import guide_plan_back_to_line
 from maapetit.agent.navigation.beacon_nav import SPRINT_GLOW_ROI, VK_LSHIFT, _is_sprinting
 from maapetit.agent.navigation.controller import ForegroundInput, relative_camera
 from maapetit.agent.navigation.line_contour import (
@@ -176,22 +177,22 @@ from maapetit.agent.tree_chopping_line import (
 
 PATROL_TICK_S: float = 0.12
 STEP_UNIT_S: float = 0.24
-FISH_CONFIRM_SETTLE_S: float = 0.12
+FISH_CONFIRM_SETTLE_S: float = 0.08
 FLICK_CHAIN_INTERVAL_S = 0.075
 FLICK_CHAIN_MIN_WAIT_S = 0.036
 FISH_CONFIRM_MATCH_PX: float = 95.0
 RIPPLE_CHECK_AFTER_S: float = 1.0  # Start observing the float, not yet protecting the cast.
 RIPPLE_SPLASH_END_S: float = 1.35  # Only the first burst can be the landing splash.
-ESCAPE_CHECK_AFTER_S: float = 2.6
-ESCAPE_EMPTY_CHECK_AFTER_S: float = 11.5
+ESCAPE_CHECK_AFTER_S: float = 3.5
+ESCAPE_EMPTY_CHECK_AFTER_S: float = 20.0
 ESCAPE_STALE_CHECK_AFTER_S: float = 7.5
 ESCAPE_CHECK_INTERVAL_S: float = 0.35
 ESCAPE_CHECK_RADIUS_PX: float = 105.0
 ESCAPE_STALE_RADIUS_PX: float = 75.0
 ESCAPE_APPROACHING_MAX_RADIUS_PX: float = 165.0
 ESCAPE_APPROACHING_MIN_STEP_PX: float = 12.0
-ESCAPE_MISS_STREAK: int = 3
-ESCAPE_EMPTY_MISS_STREAK: int = 5
+ESCAPE_MISS_STREAK: int = 8
+ESCAPE_EMPTY_MISS_STREAK: int = 10
 ESCAPE_MIN_WATER_PX_FOR_EMPTY: int = 10000
 ESCAPE_WEAK_RECHECK_CONF_FISH: float = 0.16
 RECAST_SEARCH_RADIUS_PX: float = 300.0
@@ -282,19 +283,35 @@ SEARCH_STEP_DX: int = 260
 # seen ahead (further when the line ran straight) before turning round or stopping.
 DEAD_END_CREEP_TICKS: int = 2
 DEAD_END_CREEP_STRAIGHT_TICKS: int = 3
-SHORE_APPROACH_MAX_PULSES: int = 6
-SHORE_APPROACH_FIRST_PULSE_S: float = 0.36
-SHORE_APPROACH_PULSE_S: float = 0.24
+SHORE_APPROACH_MAX_PULSES: int = 16
+SHORE_APPROACH_FIRST_PULSE_S: float = 0.45
+SHORE_APPROACH_PULSE_S: float = 0.30
 SHORE_APPROACH_SETTLE_S: float = 0.04
 SHORE_AIRWALL_STALL_PX: float = 9.0
-SHORE_AIRWALL_CONFIRM_STREAK: int = 2
+SHORE_AIRWALL_CONFIRM_STREAK: int = 1
 SHORE_ALREADY_AT_EDGE_PX: float = 90.0
-SHORE_APPROACH_MAX_DISPLACEMENT_PX: float = 220.0
-SHORE_APPROACH_MAX_LINE_DIST_PX: float = 290.0
+SHORE_APPROACH_MAX_DISPLACEMENT_PX: float = 900.0
+SHORE_APPROACH_MAX_LINE_DIST_PX: float = 900.0
 SHORE_APPROACH_CLOSE_FISH_PX: float = 155.0
-SHORE_RETURN_FIRST_PULSE_S: float = 0.34
-SHORE_RETURN_PULSE_S: float = 0.22
-SHORE_RETURN_DONE_LINE_DIST_PX: float = 55.0
+SHORE_RETURN_FIRST_PULSE_S: float = 0.40
+SHORE_RETURN_PULSE_S: float = 0.26
+SHORE_RETURN_DONE_LINE_DIST_PX: float = 90.0
+
+# 奔跑近鱼迟滞刹车与起跑冷却（远鱼不打断直道奔跑）
+SPRINT_BRAKE_DIST_PX: float = 240.0
+SPRINT_BRAKE_RELEASE_PX: float = 288.0
+SPRINT_BRAKE_TTL_S: float = 0.90
+SPRINT_REENTER_COOLDOWN_S: float = 0.80
+# 正常巡逻状态下守卫降频间隔（出现任何遮挡/弹窗立即恢复每 tick 检测）
+GUARD_PATROL_INTERVAL_S: float = 0.45
+# 死端 90° 直角弯扫描、丢线撞墙贴滑自救与周期顿足观察参数
+DEAD_END_CORNER_SCAN_DX: int = 1500
+DEAD_END_CORNER_MAX_BEARING_DEG: float = 45.0
+DEAD_END_CORNER_MIN_REACH_PX: float = 120.0
+AIRWALL_RECOVERY_MAX_S: float = 12.0
+AIRWALL_STALL_FRAME_DIFF: float = 3.0
+PEEK_WATER_INTERVAL_S: float = 3.0
+PEEK_WATER_HOLD_S: float = 0.45
 _OPPOSITE_MOVE_KEY: dict[str, str] = {
     "left": "right",
     "right": "left",
@@ -396,6 +413,7 @@ class _PatrolPopupState:
     hidden_hud_diag_logged: bool = False
     retract_attempts: int = 0
     next_vitality_check_at: float = -999.0
+    last_guard_ok_at: float = -999.0
 
 
 @dataclass(frozen=True)
@@ -542,11 +560,8 @@ def _approach_shore_airwall(
     segment_frame: Callable[[Frame], InlandSegResult | None] | None = None,
 ) -> _ShoreApproachResult:
     """Walk toward the fish/water until bumped against the shoreline air-wall, then reacquire the fish."""
-    init_shore_dist = _measure_shore_distance_px((target.cx, target.cy), water_mask)
-    if init_shore_dist is not None:
-        if init_shore_dist <= SHORE_ALREADY_AT_EDGE_PX:
-            return _ShoreApproachResult(target, frame, (), 0, 0.0, 0.0, True)
-    elif target.dist_to_player <= SHORE_APPROACH_CLOSE_FISH_PX:
+    # 只要还没走到鱼跟前，就继续朝鱼靠近，不再因「脚边就是水」而原地提前起竿
+    if target.dist_to_player <= SHORE_APPROACH_CLOSE_FISH_PX:
         return _ShoreApproachResult(target, frame, (), 0, 0.0, 0.0, False)
 
     keys = _choose_shore_approach_keys(target, water_mask=water_mask)
@@ -561,6 +576,9 @@ def _approach_shore_airwall(
     for pulse_idx in range(SHORE_APPROACH_MAX_PULSES):
         if runtime.stopped:
             return _ShoreApproachResult(None, prev_frame, keys, moved_pulses, cum_dx, cum_dy, hit_airwall)
+        if pulse_idx > 0:
+            # 每走一步都按鱼的预估位置重新校正方向，直到贴近或顶到离鱼最近的空气墙
+            keys = _choose_shore_approach_keys(replace(target, cx=exp_x, cy=exp_y), water_mask=None)
         dur = SHORE_APPROACH_FIRST_PULSE_S if pulse_idx == 0 else SHORE_APPROACH_PULSE_S
         _hold_keys_pulse(adapter, keys, dur)
         runtime.sleep(SHORE_APPROACH_SETTLE_S)
@@ -568,6 +586,13 @@ def _approach_shore_airwall(
         if cur_frame is None:
             break
         sdx, sdy = _measure_ground_shift_px(prev_frame, cur_frame)
+        # 过滤重复纹理（如竖直白线）在 phaseCorrelate 正交轴上产生的假跳变，避免把侧移误算成后退
+        has_lr = ("left" in keys) or ("right" in keys)
+        has_fb = ("forward" in keys) or ("backward" in keys)
+        if has_lr and not has_fb and abs(sdy) > max(40.0, abs(sdx) * 0.45):
+            sdy = 0.0
+        elif has_fb and not has_lr and abs(sdx) > max(40.0, abs(sdy) * 0.45):
+            sdx = 0.0
         step_dist = math.hypot(sdx, sdy)
         prev_frame = cur_frame
         cum_dx += sdx
@@ -582,9 +607,6 @@ def _approach_shore_airwall(
                 wm_now = seg_now.water_mask if (seg_now is not None and seg_now.water_px >= 2000) else None
                 cur_shore_dist = _measure_shore_distance_px((exp_x, exp_y), wm_now)
                 at_water_edge = cur_shore_dist is not None and cur_shore_dist <= SHORE_ALREADY_AT_EDGE_PX
-            # Pulse 0 often spends most of its duration turning the character 90° from the white-line
-            # heading toward the pond; require a confirming stall (or confirmed water-edge contact after
-            # already stepping) so we don't falsely abort while still standing on the white line.
             if stall_streak >= SHORE_AIRWALL_CONFIRM_STREAK or at_water_edge:
                 hit_airwall = True
                 break
@@ -596,7 +618,7 @@ def _approach_shore_airwall(
             break
         if math.hypot(cum_dx, cum_dy) >= SHORE_APPROACH_MAX_DISPLACEMENT_PX:
             break
-        if water_mask is None and math.hypot(exp_x - 640.0, exp_y - 450.0) <= SHORE_APPROACH_CLOSE_FISH_PX:
+        if math.hypot(exp_x - 640.0, exp_y - 450.0) <= SHORE_APPROACH_CLOSE_FISH_PX:
             break
 
     if moved_pulses > 0 or hit_airwall:
@@ -672,7 +694,8 @@ def _return_to_white_line(
             break
         if math.hypot(sdx, sdy) < SHORE_AIRWALL_STALL_PX:
             stall_streak += 1
-            if stall_streak >= SHORE_AIRWALL_CONFIRM_STREAK:
+            # 回线时首步常在原地转身，需连续两次零位移才判定受阻退出
+            if stall_streak >= max(2, SHORE_AIRWALL_CONFIRM_STREAK):
                 break
         else:
             stall_streak = 0
@@ -698,6 +721,17 @@ def _timed_stop_label(stop_ctrl: FishingStopController) -> str:
     return stop_ctrl.duration_reason_label()
 
 
+def _frame_luma_diff(a: Frame | None, b: Frame | None) -> float:
+    """计算两帧缩放灰度图的平均绝对差，用于判断角色是否顶墙停滞。"""
+    if a is None or b is None or a.size == 0 or b.size == 0:
+        return 99.0
+    ga = cv2.cvtColor(a, cv2.COLOR_BGR2GRAY) if a.ndim == 3 else a
+    gb = cv2.cvtColor(b, cv2.COLOR_BGR2GRAY) if b.ndim == 3 else b
+    ga = cv2.resize(ga, (160, 90), interpolation=cv2.INTER_AREA)
+    gb = cv2.resize(gb, (160, 90), interpolation=cv2.INTER_AREA)
+    return float(np.mean(cv2.absdiff(ga, gb)))
+
+
 class _ContinuousLinePatrol:
     """Continuous `W` + Pure Pursuit + smart `Shift` sprint controller for white-line routes."""
 
@@ -709,12 +743,18 @@ class _ContinuousLinePatrol:
         sunrise_h: float = GAME_DEFAULT_SUNRISE_H,
         sunset_h: float = GAME_DEFAULT_SUNSET_H,
         dead_end_confirm_ticks: int = DEAD_END_CONFIRM_TICKS,
+        enable_airwall_line_recovery: bool = False,
+        enable_periodic_peek: bool = False,
+        enable_dead_end_corner_scan: bool = True,
     ) -> None:
         self._plan_fn = plan_fn
         self._cam = (lambda *a, **kw: relative_camera(*a, **kw)) if camera_move_fn is None else camera_move_fn
         self._sunrise_h: float = float(sunrise_h)
         self._sunset_h: float = float(sunset_h)
         self._dead_end_confirm_ticks: int = max(1, int(dead_end_confirm_ticks))
+        self._enable_airwall_line_recovery: bool = bool(enable_airwall_line_recovery)
+        self._enable_periodic_peek: bool = bool(enable_periodic_peek)
+        self._enable_dead_end_corner_scan: bool = bool(enable_dead_end_corner_scan)
         self.walking: bool = False
         self.walk_seconds: float = 0.0
         self.last_bearing_deg: float = 0.0
@@ -756,6 +796,135 @@ class _ContinuousLinePatrol:
         self._turn_hint_ticks: int = 0
         self._last_seen_straight: bool = False
         self._dead_end_creep_ticks: int = 0
+        # 鱼塘巡逻增强状态：回线引导拍数、近鱼迟滞刹车、死端 90° 扫描、撞墙兜底与顿足观察
+        self._guide_ticks: int = 0
+        self._near_fish_dist: float | None = None
+        self._near_fish_at: float = -999.0
+        self._sprint_braked: bool = False
+        self._dead_end_corner_scanned: bool = False
+        self._airwall_rec_start_at: float | None = None
+        self._airwall_rec_hit_wall: bool = False
+        self._peek_last_at: float | None = None
+        self._peek_until: float = -999.0
+
+    def note_fish_distance(self, min_dist_px: float | None, now: float) -> None:
+        """记录本帧最近鱼影距离，用于奔跑近鱼迟滞刹车判断。"""
+        if min_dist_px is None:
+            return
+        self._near_fish_dist = float(min_dist_px)
+        self._near_fish_at = float(now)
+
+    def is_fish_near_for_sprint(self, now: float) -> bool:
+        """判断最近鱼影是否已近到需要退出奔跑（带 240px / 288px 迟滞避免反复抖动）。"""
+        if self._near_fish_dist is None or (float(now) - self._near_fish_at) > SPRINT_BRAKE_TTL_S:
+            self._sprint_braked = False
+            return False
+        thr = SPRINT_BRAKE_RELEASE_PX if self._sprint_braked else SPRINT_BRAKE_DIST_PX
+        near = self._near_fish_dist <= thr
+        self._sprint_braked = near
+        return near
+
+    def _scan_dead_end_corner(self, runtime: Runtime, adapter: ForegroundInput) -> bool:
+        """到达死端确认前左右各转约 90° 扫描接续白线，命中直角弯则保持朝向继续巡逻。"""
+        if not callable(getattr(runtime, "capture", None)):
+            return False
+        self._dead_end_corner_scanned = True
+        ppd = self.cam_px_per_deg
+        scan_dx = max(300, min(2400, int(round(90.0 * ppd)))) if ppd is not None else DEAD_END_CORNER_SCAN_DX
+        for sign in (1, -1):
+            if runtime.stopped:
+                return False
+            self._cam(runtime.controller, sign * scan_dx, 0)
+            runtime.sleep(0.18)
+            fr = runtime.capture()
+            if fr is not None:
+                p2 = self._plan_fn(fr)
+                if (
+                    p2.found
+                    and (not p2.at_dead_end)
+                    and abs(float(p2.bearing_deg)) <= DEAD_END_CORNER_MAX_BEARING_DEG
+                    and float(p2.reach_px) >= DEAD_END_CORNER_MIN_REACH_PX
+                ):
+                    self.stop_walk(adapter)
+                    self.dead_end_ticks = 0
+                    self.missing_ticks = 0
+                    self._missing_recovery_streak = 0
+                    self._missing_search_step = 0
+                    self._non_progress_search_ticks = 0
+                    runtime.log("死端 90° 扫描发现接续白线，保持朝向继续沿线巡逻。", detail=True)
+                    return True
+            self._cam(runtime.controller, -sign * scan_dx, 0)
+            runtime.sleep(0.10)
+        return False
+
+    def _step_airwall_recovery(
+        self,
+        runtime: Runtime,
+        adapter: ForegroundInput,
+        *,
+        now: float,
+    ) -> tuple[Literal["moved", "line_lost"], float]:
+        """原地找线失败后的撞墙搜索兜底：向前找空气墙，顶墙后轻转贴墙滑行找回白线。"""
+        if self._airwall_rec_start_at is None:
+            self._airwall_rec_start_at = float(now)
+            self._airwall_rec_hit_wall = False
+            runtime.log("原地寻线失败，进入撞墙搜索兜底（最长 %.0fs）。" % AIRWALL_RECOVERY_MAX_S, detail=True)
+        elapsed = float(now) - self._airwall_rec_start_at
+        if (elapsed > AIRWALL_RECOVERY_MAX_S and not self._airwall_rec_hit_wall) or (
+            elapsed > AIRWALL_RECOVERY_MAX_S * 2.0
+        ):
+            self._airwall_rec_start_at = None
+            self._airwall_rec_hit_wall = False
+            self.stop_walk(adapter)
+            return ("line_lost", 0.0)
+        before = runtime.capture() if callable(getattr(runtime, "capture", None)) else None
+        self.start_walk(adapter)
+        adapter.wait(0.20, restore=False)
+        after = runtime.capture() if callable(getattr(runtime, "capture", None)) else None
+        diff = _frame_luma_diff(before, after)
+        if diff < AIRWALL_STALL_FRAME_DIFF:
+            if not self._airwall_rec_hit_wall:
+                runtime.log(f"丢线搜索触达空气墙（帧差 {diff:.1f}），轻转贴墙滑行找回白线。", detail=True)
+            self._airwall_rec_hit_wall = True
+            self._cam(runtime.controller, 70, 0)
+            runtime.sleep(0.10)
+        return ("moved", 26.0)
+
+    def _maybe_periodic_peek(
+        self,
+        runtime: Runtime,
+        adapter: ForegroundInput,
+        *,
+        now: float,
+        align_camera: bool,
+        has_fish_candidate: bool,
+    ) -> bool:
+        """直道巡逻每隔数秒短暂停步左右轻扫水面，避免高速奔跑错过边缘或阴影鱼影。"""
+        if (not self._enable_periodic_peek) or (not align_camera) or self.pivoting or self.at_corner:
+            return False
+        if has_fish_candidate:
+            self._peek_until = -999.0
+            return False
+        now_f = float(now)
+        if self._peek_last_at is None:
+            self._peek_last_at = now_f
+            return False
+        if now_f < self._peek_until:
+            self.stop_walk(adapter)
+            runtime.sleep(0.08)
+            return True
+        if (now_f - self._peek_last_at) >= PEEK_WATER_INTERVAL_S:
+            self._peek_last_at = now_f
+            self._peek_until = now_f + PEEK_WATER_HOLD_S
+            self.stop_walk(adapter)
+            self._cam(runtime.controller, 45, 0)
+            runtime.sleep(0.10)
+            self._cam(runtime.controller, -90, 0)
+            runtime.sleep(0.10)
+            self._cam(runtime.controller, 45, 0)
+            runtime.sleep(0.06)
+            return True
+        return False
 
     @property
     def grid_steps(self) -> int:
@@ -980,7 +1149,7 @@ class _ContinuousLinePatrol:
         self.currently_sprinting = sprinting_now
         if sprinting_now == want:
             return False
-        if want and (now - self.last_sprint_toggle_at) < 1.8:
+        if want and (now - self.last_sprint_toggle_at) < SPRINT_REENTER_COOLDOWN_S:
             return False
         if (not want) and (now - self.last_sprint_stop_at) < 0.40:
             return False
@@ -1098,8 +1267,24 @@ class _ContinuousLinePatrol:
         has_fish_candidate: bool,
         enable_sprint: bool,
         tick_s: float = PATROL_TICK_S,
+        seg_white_line_mask: Frame | None = None,
     ) -> tuple[Literal["moved", "pivoted", "turned_around", "route_end", "corner_needs_camera", "line_lost"], float]:
         """Execute one continuous Pure Pursuit step; returns `(status, approx_forward_px)`."""
+        # 抛竿后站在水边、白线在侧后方导致 `found=False` 时，优先引导走回画面内最近白线
+        if align_camera and not plan.found:
+            plan, self._guide_ticks = guide_plan_back_to_line(
+                frame,
+                plan,
+                seg_mask=seg_white_line_mask,
+                guide_ticks=self._guide_ticks,
+            )
+        elif plan.found:
+            self._guide_ticks = 0
+        if plan.found and not plan.at_dead_end:
+            self._dead_end_corner_scanned = False
+            self._airwall_rec_start_at = None
+            self._airwall_rec_hit_wall = False
+
         last_pivot, self._last_pivot = self._last_pivot, None
         self._after_pause = self._last_step_at is not None and float(now) - self._last_step_at > CORNER_PAUSE_S
         self._last_step_at = float(now)
@@ -1132,6 +1317,15 @@ class _ContinuousLinePatrol:
                 runtime.sleep(0.06)
                 return ("pivoted", 0.0)
             self.stop_walk(adapter)
+            # 死端确认后，在掉头或结束前先左右各转 90° 扫描直角接续白线
+            if (
+                self._enable_dead_end_corner_scan
+                and align_camera
+                and (not has_fish_candidate)
+                and (not self._dead_end_corner_scanned)
+                and self._scan_dead_end_corner(runtime, adapter)
+            ):
+                return ("pivoted", 0.0)
             if loop_at_end:
                 if not align_camera:
                     return ("corner_needs_camera", 0.0)
@@ -1181,6 +1375,8 @@ class _ContinuousLinePatrol:
                 return ("moved", 26.0)
             self.stop_walk(adapter)
             if self.missing_ticks > MAX_MISSING_LINE_TICKS or self._non_progress_search_ticks > MAX_NON_PROGRESS_SEARCH_TICKS:
+                if self._enable_airwall_line_recovery and not has_fish_candidate:
+                    return self._step_airwall_recovery(runtime, adapter, now=now)
                 return ("line_lost", 0.0)
             if align_camera and self.missing_ticks <= 10:
                 # Lost on a bend (overshot it): look round toward the bend. Lost on a straight: progressive sector
@@ -1323,6 +1519,15 @@ class _ContinuousLinePatrol:
         self._non_progress_search_ticks = 0
         if abs(plan.bearing_deg) <= 38.0:
             self._reset_pivot_lock()
+
+        if self._maybe_periodic_peek(
+            runtime,
+            adapter,
+            now=now,
+            align_camera=align_camera,
+            has_fish_candidate=has_fish_candidate,
+        ):
+            return ("pivoted", 0.0)
 
         careful = (
             abs(plan.preview_bearing_deg) >= CAREFUL_PREVIEW_DEG
@@ -2006,6 +2211,7 @@ def _reset_patrol_after_overlay(
     popup_state.hidden_hud_miss_streak = 0
     popup_state.hidden_hud_diag_logged = False
     popup_state.retract_attempts = 0
+    popup_state.last_guard_ok_at = -999.0
 
 
 def _recover_stuck_hidden_hud(
@@ -2179,6 +2385,16 @@ def _guard_patrol_frame(
 ]:
     """Handle network reconnect, dialogue/popups, vitality limit, and stamina checks on one patrol frame."""
     state = popup_state if popup_state is not None else _PatrolPopupState()
+    now_entry = task_time.monotonic()
+    if (
+        popup_state is not None
+        and state.consecutive_skip_ticks == 0
+        and state.blurred_rod_occluded_streak == 0
+        and state.hidden_hud_miss_streak == 0
+        and state.retract_attempts == 0
+        and (now_entry - state.last_guard_ok_at) < GUARD_PATROL_INTERVAL_S
+    ):
+        return ("ok", frame)
 
     net_res = check_network_guard(net_guard, runtime, frame, f_vision, adapter)
     match net_res:
@@ -2434,6 +2650,13 @@ def _guard_patrol_frame(
 
     # 与海岸巡逻一致，忽略进食动画尾部短暂重现的 0；抛竿时的体力不足提示仍正常处理。
     if task_time.monotonic() < counters.post_eat_grace_until:
+        if (
+            state.consecutive_skip_ticks == 0
+            and state.blurred_rod_occluded_streak == 0
+            and state.hidden_hud_miss_streak == 0
+            and state.retract_attempts == 0
+        ):
+            state.last_guard_ok_at = task_time.monotonic()
         return ("ok", frame)
     stam = ensure_stamina(
         runtime,
@@ -2447,6 +2670,7 @@ def _guard_patrol_frame(
     )
     if isinstance(stam, StaminaExhausted):
         patrol.stop_walk(adapter)
+        state.last_guard_ok_at = -999.0
         if runtime.stopped:
             counters.stop_reason = "手动停止"
             return ("stopped", stam.frame)
@@ -2456,6 +2680,14 @@ def _guard_patrol_frame(
     if stam.released:
         patrol.walking = False
         counters.post_eat_grace_until = task_time.monotonic() + 5.0
+        state.last_guard_ok_at = -999.0
+    elif (
+        state.consecutive_skip_ticks == 0
+        and state.blurred_rod_occluded_streak == 0
+        and state.hidden_hud_miss_streak == 0
+        and state.retract_attempts == 0
+    ):
+        state.last_guard_ok_at = task_time.monotonic()
     counters.eats += stam.eats_added
     return ("ok", stam.frame)
 
@@ -2853,12 +3085,21 @@ def run_inland_lake_fishing(
         if inland_seg is None:
             return None
         with timed("seg"):
+            if isinstance(inland_seg, InlandSegmenterAI):
+                return inland_seg.segment(img, pond_line_fallback=True, drop_wall_rim=True)
             return inland_seg.segment(img)
 
     def _segment_water_only(img: Frame) -> InlandSegResult | None:
         if inland_seg is None:
             return None
         with timed("seg"):
+            if isinstance(inland_seg, InlandSegmenterAI):
+                return inland_seg.segment(
+                    img,
+                    refine_white_line_cv=False,
+                    pond_line_fallback=True,
+                    drop_wall_rim=False,
+                )
             return inland_seg.segment(img, refine_white_line_cv=False)
 
     patrol_ref: list[_ContinuousLinePatrol] = []
@@ -2967,6 +3208,8 @@ def run_inland_lake_fishing(
         sunrise_h=sunrise_h,
         sunset_h=sunset_h,
         dead_end_confirm_ticks=2 if active_line_model == "v4" else DEAD_END_CONFIRM_TICKS,
+        enable_airwall_line_recovery=bool(params.get("airwall_line_recovery", True)),
+        enable_periodic_peek=bool(params.get("periodic_water_peek", True)),
     )
     patrol_ref.append(patrol)
     counters = _SessionCounters()
@@ -3192,9 +3435,19 @@ def run_inland_lake_fishing(
             seg_res = _segment_frame(frame)
             water_mask = seg_res.water_mask if (seg_res is not None and seg_res.water_px >= 2000) else None
             can_scan_fish = now_t >= skip_fish_until
+            detected_patrol_fishes = (
+                _detect_fish_with_water(frame, water_mask=water_mask)
+                if can_scan_fish
+                else []
+            )
+            if detected_patrol_fishes:
+                patrol.note_fish_distance(
+                    min(float(f.dist_to_player) for f in detected_patrol_fishes),
+                    now_t,
+                )
             castable = (
                 filter_castable_inland_fishes(
-                    _detect_fish_with_water(frame, water_mask=water_mask),
+                    detected_patrol_fishes,
                     target_quality=target_quality,
                     skip_zones=skip_zones,
                     now=now_t,
@@ -3309,6 +3562,10 @@ def run_inland_lake_fishing(
                     catches=counters.catches,
                 )
 
+            # 仅在正在越界追踪或最近鱼影进入 240px（288px 迟滞释放）时刹住奔跑，远鱼不打断直道疾跑
+            near_fish_brake = (counters.range_retry is not None) or (
+                (approaching_fish or bool(castable)) and patrol.is_fish_near_for_sprint(now_t)
+            )
             with timed("patrol"):
                 step_status, fwd_px = patrol.step(
                     runtime,
@@ -3318,8 +3575,9 @@ def run_inland_lake_fishing(
                     now=now_t,
                     align_camera=align_camera,
                     loop_at_end=(route_end_mode == "turnaround"),
-                    has_fish_candidate=approaching_fish or bool(castable),
+                    has_fish_candidate=near_fish_brake,
                     enable_sprint=enable_sprint and counters.range_retry is None,
+                    seg_white_line_mask=seg_res.white_line_mask if seg_res is not None else None,
                 )
             if step_status == "moved":
                 skip_zones = shift_skip_zones(skip_zones, shift_dy=fwd_px, now=task_time.monotonic())
