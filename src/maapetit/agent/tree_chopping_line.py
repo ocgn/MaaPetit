@@ -141,6 +141,24 @@ TASK_NIGHT_HUE_S_MIN = 20
 # 1.8-3.4 times as tall, and mostly taken by that grey-pink rule alone (`SAND_DUSK_SOIL_S_RATIO`). A tile seen at
 # dusk was never narrower than 36 px or taller than 1.64 times its width, except a sliver of one in a crown's
 # shade (12-12 18:38, 32x66 px), and that one the sand windows took most of.
+# 白天树冠投影或阴天下的原始沙土路：亮度低于直射下限（V 88-130），但饱和度低于耕种土路（S 145-190），
+# 色相仍落在暖沙区间，与草地（H >= 30）和树干（V <= 86, S >= 150）分离。
+TASK_DAY_SHADE_H = (12, 24)
+TASK_DAY_SHADE_S = (50, 138)
+TASK_DAY_SHADE_V_MIN = 88
+# 阴天或漫反射下偏淡的沙土砖（饱和度略低于晴天 70 下限，避开直射四方砖 H 23-27）。
+TASK_DAY_PALE_H = (10, 22)
+TASK_DAY_PALE_S = (48, 70)
+TASK_DAY_PALE_V_MIN = 110
+# 若白天画面整体光照远暗于默认晴天（阴雨天、大片树影，或游戏内气象钟日照与选项不一致导致实为低光），
+# 脚下耕种土路中位亮度偏低时启用同帧相对土路对比规则兜底。
+TASK_DAY_DARK_SOIL_V_MAX = 85.0
+TASK_DAY_REL_H_MAX = 24
+TASK_DAY_REL_V = (68, 175)
+TASK_DAY_REL_SOIL_V_RATIO = 1.35
+TASK_DAY_REL_SOIL_S_RATIO = 0.92
+TASK_DAY_REL_PALE_S_RATIO = 0.72
+TASK_DAY_REL_PALE_V_DELTA = 12.0
 TASK_DUSK_STRIP_MAX_W = 40
 TASK_DUSK_STRIP_RATIO = 1.75
 TASK_MIN_AREA_PX = 1200
@@ -155,10 +173,24 @@ TASK_PARTIAL_MIN_FILL = 0.45  # Of its box: a tile's piece is a solid patch, not
 # Only ahead of and at the feet row, where the route still looks for tiles; further behind the pieces are lit
 # plaza stones and the like (12-12 21:03: two such ~670 px pieces 250 px behind the feet).
 TASK_PARTIAL_MAX_DY = 80.0
-# One tile shows at most ~90x70 px: a bigger blob is sunlit bare ground or sky the weaker-sun floor lets in.
-TASK_MAX_BOX_PX = (130, 100)
-TASK_SIDE_DX = (45.0, 170.0)  # A spur's center sits about one tile (100 px) beside the line.
+# 单块砖最大外接框与面积：兼容镜头略微拉近，同时继续挡住满屏天空与大片裸地。
+TASK_MAX_BOX_PX = (160, 120)
+TASK_MAX_AREA_PX = 19200
+# 同侧多块沙土砖未空一格而连成一条纵向带时，只要宽度属于路侧单格带范围，按单格高度切分提取。
+TASK_STRIP_MIN_W_PX = 36
+TASK_STRIP_MAX_W_PX = 160
+TASK_STRIP_MAX_H_PX = 560
+TASK_STRIP_SLICE_STEP_PX = GRID_STEP_Y
+TASK_STRIP_SLICE_MIN_AREA_PX = 900
+# 侧砖偏移与中线判定的分界连续衔接（消除 40..45px 死区），上限放宽至 190px 兼容轻度拉近镜头。
+TASK_SIDE_DX = (40.0, 190.0)
 TASK_INLINE_DX = 40.0
+# 当沙土砖外侧被树冠挡住大半、只露出紧贴白线路的内侧边缘时，按外边界伸入路侧的深度归为侧砖。
+TASK_PARTIAL_OUTER_REACH_PX = 62.0
+TASK_PARTIAL_CENTER_MIN_DX = 30.0
+TASK_REJECT_LOG_LIMIT = 4
+TASK_REJECT_NEAR_DX = 240.0
+TASK_REJECT_MIN_AREA_PX = 300
 
 # --- Light through the game's day (server time, UTC+8) ------------------------------------------------
 # Sunrise and sunset are each player's own setting (气象钟 → 日照; a change takes effect the next
@@ -423,6 +455,10 @@ class LineRouteView:
     # Open (not under the sprite) rows between the head and the first sight of the leg ahead. With a corner at the
     # feet, a line that only starts past open ground is another stretch beyond the turn, not this leg going on.
     ahead_gap_px: float = 0.0
+    # 同帧白线旁耕种土路的中位 (S, V)，用于白天暗光自适应及步进诊断日志。
+    soil_sv: tuple[float, float] | None = None
+    # 被几何或色域护栏滤除的近路候选沙土块摘要：(原因, 面积, 宽, 高, 相对白线横向偏移)。
+    rejected_task_blobs: tuple[tuple[str, int, int, int, int], ...] = ()
 
     def side_tiles(self) -> list[ForwardChopTile]:
         return [t for t in self.tiles if t.side in ("west", "east")]
@@ -690,6 +726,28 @@ def _task_masks(
             m |= (hue >= h_lo) & (hue <= h_hi) & (sat >= s_lo) & (sat <= s_hi) & (val >= v_min)
         if light.dusk:  # Where in the scene night has already fallen: its sand.
             m |= _night_sand(hue, sat, val, warm=False)
+        else:
+            # 白天树冠阴影与阴天漫反射补全：覆盖落在树影下偏暗或阴天偏淡的原始沙土路，避免整砖掉出直射主窗。
+            shade = (
+                (hue >= TASK_DAY_SHADE_H[0])
+                & (hue <= TASK_DAY_SHADE_H[1])
+                & (sat >= TASK_DAY_SHADE_S[0])
+                & (sat <= min(TASK_DAY_SHADE_S[1], light.task_day_s_max))
+                & (val >= TASK_DAY_SHADE_V_MIN)
+                & (val < light.task_day_v_min)
+            )
+            if soil_sv is not None and soil_sv[1] < 110.0:
+                # 脚下路土本身也在阴影中时，要求阴影沙土比路土更亮或明显更淡，避免把阴影耕种土路误收进来。
+                soil_s, soil_v = soil_sv
+                shade &= (val >= soil_v + 12.0) | (sat <= soil_s - 15.0)
+            pale = (
+                (hue >= TASK_DAY_PALE_H[0])
+                & (hue <= TASK_DAY_PALE_H[1])
+                & (sat >= TASK_DAY_PALE_S[0])
+                & (sat < TASK_DAY_PALE_S[1])
+                & (val >= TASK_DAY_PALE_V_MIN)
+            )
+            m |= shade | pale
         windowed = m.copy()
         if light.dusk and soil_sv is not None:
             soil_s, soil_v = soil_sv
@@ -698,8 +756,21 @@ def _task_masks(
                 (sat <= soil_s) & (val >= SAND_DUSK_SOIL_V_RATIO * soil_v)
             )
             m |= reddish & paler & (val >= SAND_DUSK_GREY_V[0]) & (val <= SAND_DUSK_GREY_V[1])
+        elif not light.dusk and soil_sv is not None and soil_sv[1] <= TASK_DAY_DARK_SOIL_V_MAX:
+            # 阴雨天、大片树影或游戏内气象钟与设置不同导致白天脚下路土整体偏暗时，按同帧土路相对亮度/饱和度兜底。
+            soil_s, soil_v = soil_sv
+            warm_or_pale = (
+                (hue <= TASK_DAY_REL_H_MAX)
+                | (hue >= SAND_DUSK_GREY_H[1])
+                | (sat <= SAND_DUSK_GREY_S_ANY_H)
+            )
+            brighter = (val >= soil_v * TASK_DAY_REL_SOIL_V_RATIO) & (sat <= soil_s * TASK_DAY_REL_SOIL_S_RATIO)
+            paler = (sat <= soil_s * TASK_DAY_REL_PALE_S_RATIO) & (val >= soil_v + TASK_DAY_REL_PALE_V_DELTA)
+            m |= warm_or_pale & (brighter | paler) & (val >= TASK_DAY_REL_V[0]) & (val <= TASK_DAY_REL_V[1])
     mask = m.astype(np.uint8) * 255
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    # 轻度闭运算仅桥接单块沙土砖内部的细小树叶阴影/纹理裂纹，不会连接相隔一格的相邻砖块。
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
     mask[build_chop_hud_mask(h, w) > 0] = 0
     mask[build_player_sprite_mask(h, w) > 0] = 0
     return mask, windowed
@@ -841,13 +912,16 @@ def _observe_line_route(
     fit = _fit_leg(points, ox, oy)
     if fit is None:
         branches = _find_branches(visible, None, oy, sx0, sx1, sy0, sy1)
-        tiles = _task_tiles(hsv, lighting, light, soil, tl_mask, None, tile_mask=tile_mask)
+        tiles, soil_sv, rejected_blobs = _extract_task_tiles(
+            hsv, lighting, light, soil, tl_mask, None, tile_mask=tile_mask
+        )
         # Just turned onto a leg whose near part the sprite covers and a crown the rest: the line straight up
         # the player's column further on still says it goes on.
         resume = _resume_ahead(visible, lambda y: float(ox), oy, sy0 - 1, 0.0)
         return LineRouteView(
             None, None, 0.0, 0.0, branches, False, resume is not None, line_px,
             lighting=lighting, tiles=tiles, resume_ahead_px=resume,
+            soil_sv=soil_sv, rejected_task_blobs=rejected_blobs,
         )
     a, b, leg_rows = fit
     jog_row = _jog_row_below(visible, points, (a, b), ox, oy, sx0, sx1, sy0, sy1)
@@ -957,6 +1031,9 @@ def _observe_line_route(
     elif resume_ahead is not None:
         hidden_ahead = True
 
+    tiles, soil_sv, rejected_blobs = _extract_task_tiles(
+        hsv, lighting, light, soil, tl_mask, leg_x, tile_mask=tile_mask
+    )
     return LineRouteView(
         rail_x=float(leg_x(oy)),
         skew_deg=_skew_from_slope(b),
@@ -968,12 +1045,14 @@ def _observe_line_route(
         line_px=line_px,
         under_feet=under_feet,
         lighting=lighting,
-        tiles=_task_tiles(hsv, lighting, light, soil, tl_mask, leg_x, tile_mask=tile_mask),
+        tiles=tiles,
         leg_rows=int(leg_rows),
         gap_behind_px=None if first_below is None else float(first_below - oy),
         behind_capped=behind_capped,
         resume_ahead_px=resume_ahead,
         ahead_gap_px=float(ahead_gap),
+        soil_sv=soil_sv,
+        rejected_task_blobs=rejected_blobs,
     )
 
 
@@ -1037,7 +1116,32 @@ def _soil_sv_near(hsv: Frame, soil: Frame, line: Frame, leg_x) -> tuple[float, f
     return float(np.median(hsv[y0:y1, :, 1][sel])), float(np.median(hsv[y0:y1, :, 2][sel]))
 
 
-def _task_tiles(
+def _classify_tile_side(
+    cx: float,
+    cy: float,
+    x0: int,
+    x1: int,
+    x_line: float,
+    oy: int,
+    *,
+    allow_inline: bool = True,
+) -> str | None:
+    """判定候选沙土块相对白线的位置（左侧/右侧/前方中线/脚下中线），兼顾外侧半遮挡露出的内缘。"""
+    off = cx - x_line
+    if abs(off) <= TASK_INLINE_DX:
+        if off >= TASK_PARTIAL_CENTER_MIN_DX and float(x1) - x_line >= TASK_PARTIAL_OUTER_REACH_PX:
+            return "east"
+        if off <= -TASK_PARTIAL_CENTER_MIN_DX and x_line - float(x0) >= TASK_PARTIAL_OUTER_REACH_PX:
+            return "west"
+        if not allow_inline:
+            return None
+        return "ahead" if cy < oy - 0.5 * GRID_STEP_Y else "center"
+    if TASK_SIDE_DX[0] <= abs(off) <= TASK_SIDE_DX[1]:
+        return "west" if off < 0 else "east"
+    return None
+
+
+def _extract_task_tiles(
     hsv: Frame,
     lighting: str,
     light: LineLight,
@@ -1046,10 +1150,12 @@ def _task_tiles(
     leg_x,
     *,
     tile_mask: Frame | None = None,
-) -> tuple[ForwardChopTile, ...]:
+) -> tuple[tuple[ForwardChopTile, ...], tuple[float, float] | None, tuple[tuple[str, int, int, int, int], ...]]:
+    """提取白线两侧的原始沙土路任务砖（支持 AI 分割与经典视觉），并返回路土中位 (S, V) 及滤除诊断摘要。"""
     h, w = hsv.shape[:2]
     ox, oy = PLAYER_TILE_CENTER_XY
     using_ai = tile_mask is not None
+    soil_sv = _soil_sv_near(hsv, soil, line, leg_x) if lighting != "night" else None
     if tile_mask is not None:
         ai_m = (
             tile_mask
@@ -1061,50 +1167,133 @@ def _task_tiles(
         mask[build_player_sprite_mask(h, w) > 0] = 0
         windowed: MaskBool | None = None
     else:
-        soil_sv = _soil_sv_near(hsv, soil, line, leg_x) if light.dusk else None
         mask, windowed = _task_masks(hsv, lighting, light, soil_sv)
+
+    use_rel_guards = (not using_ai) and (
+        lighting in ("night", "dusk")
+        or (lighting == "day" and soil_sv is not None and soil_sv[1] <= TASK_DAY_DARK_SOIL_V_MAX)
+    )
+    use_strip_guard = (not using_ai) and (
+        lighting == "dusk"
+        or (lighting == "day" and soil_sv is not None and soil_sv[1] <= TASK_DAY_DARK_SOIL_V_MAX)
+    )
     n, labels, stats, cents = cv2.connectedComponentsWithStats(mask, connectivity=8)
     out: list[ForwardChopTile] = []
+    rejected: list[tuple[str, int, int, int, int]] = []
+
+    def _record_reject(reason: str, area_px: int, bw_px: int, bh_px: int, off_px: float) -> None:
+        if (
+            len(rejected) < TASK_REJECT_LOG_LIMIT
+            and area_px >= TASK_REJECT_MIN_AREA_PX
+            and abs(off_px) <= TASK_REJECT_NEAR_DX
+        ):
+            rejected.append((reason, area_px, bw_px, bh_px, int(round(off_px))))
+
     for i in range(1, n):
-        area = int(stats[i, 4])
-        if area < TASK_PARTIAL_MIN_AREA_PX or stats[i, 2] > TASK_MAX_BOX_PX[0] or stats[i, 3] > TASK_MAX_BOX_PX[1]:
+        bx, by, bw, bh, area = (int(v) for v in stats[i, :5])
+        cx, cy = float(cents[i][0]), float(cents[i][1])
+        x_line = leg_x(cy) if leg_x is not None else float(ox)
+        off = cx - x_line
+
+        if area < TASK_PARTIAL_MIN_AREA_PX:
+            _record_reject("small", area, bw, bh, off)
             continue
         partial = area < TASK_MIN_AREA_PX
         if partial and (
             (not using_ai and lighting == "dusk")
-            or min(int(stats[i, 2]), int(stats[i, 3])) < TASK_PARTIAL_MIN_SIDE_PX
-            or area < TASK_PARTIAL_MIN_FILL * int(stats[i, 2]) * int(stats[i, 3])
+            or min(bw, bh) < TASK_PARTIAL_MIN_SIDE_PX
+            or area < TASK_PARTIAL_MIN_FILL * bw * bh
         ):
+            _record_reject("small", area, bw, bh, off)
             continue
-        if not using_ai and lighting in ("night", "dusk"):
-            bx, by, bw, bh = (int(v) for v in stats[i, :4])
+
+        blob: MaskBool | None = None
+        if use_rel_guards:
             blob = labels[by : by + bh, bx : bx + bw] == i
             px = hsv[by : by + bh, bx : bx + bw][blob]
             tinted = px[px[:, 1] >= TASK_NIGHT_HUE_S_MIN, 0]
             if 2 * tinted.size >= area and TASK_NIGHT_COOL_H[0] <= float(np.median(tinted)) <= TASK_NIGHT_COOL_H[1]:
-                continue  # Paving or cobbles, not sand.
-            if lighting == "dusk" and bw <= TASK_DUSK_STRIP_MAX_W and bh >= TASK_DUSK_STRIP_RATIO * bw:
+                _record_reject("cool", area, bw, bh, off)
+                continue  # 灰色广场或石板，不是沙土砖。
+            if use_strip_guard and bw <= TASK_DUSK_STRIP_MAX_W and bh >= TASK_DUSK_STRIP_RATIO * bw:
                 if (
                     windowed is not None
                     and 2 * int(np.count_nonzero(windowed[by : by + bh, bx : bx + bw][blob])) < area
                 ):
-                    continue  # The dark middle of a stone path, not a tile.
-        cx, cy = float(cents[i][0]), float(cents[i][1])
-        if partial and cy - float(oy) > TASK_PARTIAL_MAX_DY:
+                    _record_reject("strip", area, bw, bh, off)
+                    continue  # 石板路中央暗条，不是沙土砖。
+
+        # 纵向连续沙土带（同侧相邻多块沙土砖紧挨连成一片）：宽度须符合单格路侧带，按一格高度切分。
+        if TASK_STRIP_MIN_W_PX <= bw <= TASK_STRIP_MAX_W_PX and TASK_MAX_BOX_PX[1] < bh <= TASK_STRIP_MAX_H_PX:
+            strip_side = _classify_tile_side(cx, cy, bx, bx + bw, x_line, oy, allow_inline=False)
+            if strip_side in ("west", "east"):
+                if blob is None:
+                    blob = labels[by : by + bh, bx : bx + bw] == i
+                n_cells = max(2, int(round(bh / float(TASK_STRIP_SLICE_STEP_PX))))
+                edges = np.linspace(0, bh, n_cells + 1)
+                sliced_any = False
+                for s_idx in range(n_cells):
+                    r0 = int(round(float(edges[s_idx])))
+                    r1 = int(round(float(edges[s_idx + 1])))
+                    if r1 <= r0:
+                        continue
+                    sub_blob = blob[r0:r1, :]
+                    sub_area = int(np.count_nonzero(sub_blob))
+                    if sub_area < TASK_STRIP_SLICE_MIN_AREA_PX:
+                        continue
+                    ys_sub, xs_sub = np.nonzero(sub_blob)
+                    scx = float(bx) + float(np.mean(xs_sub))
+                    scy = float(by + r0) + float(np.mean(ys_sub))
+                    sx0 = bx + int(xs_sub.min())
+                    sx1 = bx + int(xs_sub.max()) + 1
+                    s_line = leg_x(scy) if leg_x is not None else float(ox)
+                    s_side = _classify_tile_side(scx, scy, sx0, sx1, s_line, oy, allow_inline=False)
+                    if s_side not in ("west", "east"):
+                        continue
+                    out.append(
+                        ForwardChopTile(
+                            (scx, scy),
+                            scx - float(ox),
+                            scy - float(oy),
+                            s_side,
+                            sub_area,
+                            sx0,
+                            sx1,
+                        )
+                    )
+                    sliced_any = True
+                if sliced_any:
+                    continue
+            _record_reject("big", area, bw, bh, off)
             continue
-        x_line = leg_x(cy) if leg_x is not None else float(ox)
-        off = cx - x_line
-        if abs(off) <= TASK_INLINE_DX:
-            if partial:
-                continue  # On the road itself only a whole tile counts (a piece there is sunlit soil or a prop).
-            side = "ahead" if cy < oy - 0.5 * GRID_STEP_Y else "center"
-        elif TASK_SIDE_DX[0] <= abs(off) <= TASK_SIDE_DX[1]:
-            side = "west" if off < 0 else "east"
-        else:
-            continue  # Beside some other stretch of road, not this leg.
-        x0 = int(stats[i, 0])
-        out.append(ForwardChopTile((cx, cy), cx - float(ox), cy - float(oy), side, area, x0, x0 + int(stats[i, 2])))
-    return tuple(sorted(out, key=lambda t: t.dy))
+
+        if bw > TASK_MAX_BOX_PX[0] or bh > TASK_MAX_BOX_PX[1] or area > TASK_MAX_AREA_PX:
+            _record_reject("big", area, bw, bh, off)
+            continue
+
+        if partial and cy - float(oy) > TASK_PARTIAL_MAX_DY:
+            _record_reject("small", area, bw, bh, off)
+            continue
+
+        side = _classify_tile_side(cx, cy, bx, bx + bw, x_line, oy, allow_inline=not partial)
+        if side is None:
+            _record_reject("off", area, bw, bh, off)
+            continue
+        out.append(ForwardChopTile((cx, cy), cx - float(ox), cy - float(oy), side, area, bx, bx + bw))
+    return tuple(sorted(out, key=lambda t: t.dy)), soil_sv, tuple(rejected)
+
+
+def _task_tiles(
+    hsv: Frame,
+    lighting: str,
+    light: LineLight,
+    soil: Frame,
+    line: Frame,
+    leg_x,
+    *,
+    tile_mask: Frame | None = None,
+) -> tuple[ForwardChopTile, ...]:
+    return _extract_task_tiles(hsv, lighting, light, soil, line, leg_x, tile_mask=tile_mask)[0]
 
 
 def _find_branches(visible, leg_x, oy: int, sx0: int, sx1: int, sy0: int, sy1: int) -> tuple[LineBranch, ...]:

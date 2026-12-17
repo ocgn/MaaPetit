@@ -12,6 +12,7 @@ Designed for top-down (`最低俯视视角`) player-laid tile routes in 《星�
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 import math
 from pathlib import Path
@@ -35,7 +36,7 @@ from maapetit.agent.fishing_vision import (
     WHEEL_SEARCH_ROI,
     dismiss_fishing_blocking_popup,
 )
-from maapetit.agent.game_view import DisplayProfile, scale_bottom_anchored_roi
+from maapetit.agent.game_view import DisplayProfile, hud_roi, scale_bottom_anchored_roi
 from maapetit.agent.img_types import Frame, MaskBool
 
 
@@ -43,8 +44,31 @@ from maapetit.agent.img_types import Frame, MaskBool
 # - Player's standing tile center sits at `(640, 455)`.
 # - Horizontal 1x1 grid pitch at y~455 is `100 px`; vertical pitch under top-down foreshortening is `75 px`.
 PLAYER_TILE_CENTER_XY: tuple[int, int] = (640, 450)
+SCREEN_CENTER_Y: int = 360
 GRID_STEP_X: int = 100
 GRID_STEP_Y: int = 75
+
+
+def clamp_vertical_scale(vertical_scale: float) -> float:
+    """将归一化画面的纵向缩放系数钳制在安全范围内（16:9 为 1.0，16:10 全屏约 0.9）。"""
+    v = float(vertical_scale)
+    if not math.isfinite(v):
+        return 1.0
+    return max(0.5, min(1.5, v))
+
+
+def player_tile_center_xy(vertical_scale: float = 1.0) -> tuple[int, int]:
+    """根据当前画面的纵向缩放计算角色站立格中心坐标（以 3D 视口中心 y=360 为缩放锚点）。"""
+    v_scale = clamp_vertical_scale(vertical_scale)
+    if abs(v_scale - 1.0) < 1e-6:
+        return PLAYER_TILE_CENTER_XY
+    oy = int(round(SCREEN_CENTER_Y + (PLAYER_TILE_CENTER_XY[1] - SCREEN_CENTER_Y) * v_scale))
+    return (PLAYER_TILE_CENTER_XY[0], oy)
+
+
+def effective_grid_step_y(vertical_scale: float = 1.0) -> float:
+    """返回当前纵向缩放下的单格垂直像素步长（16:9 为 75px，16:10 约 67.5px）。"""
+    return float(GRID_STEP_Y) * clamp_vertical_scale(vertical_scale)
 
 CENTER_CELL_HALF_SIZE: tuple[int, int] = (46, 34)
 NEIGHBOR_CELL_HALF_SIZE: tuple[int, int] = (43, 29)
@@ -529,22 +553,34 @@ def build_chop_hud_mask(h: int, w: int) -> Frame:
     return hud
 
 
-def build_player_sprite_mask(h: int, w: int) -> Frame:
+def build_player_sprite_mask(h: int, w: int, *, vertical_scale: float = 1.0) -> Frame:
     """Return uint8 mask (`255` = 3D character head/torso/boots silhouette) in normalized `1280x720`.
 
     Prevents yellow/tan/orange player outfits (e.g. dinosaur costume at sunset) from ever generating
     false task-spot (`chop`) tile detections around the character's head or feet while preserving the
     outer left/right/bottom perimeter of any real chop tile under the player's feet.
+    在 16:10 全屏（`vertical_scale < 1`）下以屏幕中心 y=360 为锚点纵向压缩遮罩，避免底部多遮挡脚旁真实沙土砖。
     """
     mask = np.zeros((h, w), dtype=np.uint8)
     sy = h / 720.0
     sx = w / 1280.0
+    v_scale = clamp_vertical_scale(vertical_scale)
+
+    def _map_y(ref_y: float) -> int:
+        if abs(v_scale - 1.0) < 1e-6:
+            return int(round(ref_y * sy))
+        scaled_y = SCREEN_CENTER_Y + (ref_y - SCREEN_CENTER_Y) * v_scale
+        return int(round(scaled_y * sy))
+
+    y_head0 = max(0, _map_y(306))
+    y_mid = max(y_head0, min(h, _map_y(395)))
+    y_feet = max(y_mid, min(h, _map_y(459)))
     mask[
-        max(0, int(round(306 * sy))) : min(h, int(round(395 * sy))),
+        y_head0:y_mid,
         max(0, int(round(609 * sx))) : min(w, int(round(679 * sx))),
     ] = 255
     mask[
-        max(0, int(round(395 * sy))) : min(h, int(round(459 * sy))),
+        y_mid:y_feet,
         max(0, int(round(607 * sx))) : min(w, int(round(664 * sx))),
     ] = 255
     return mask
@@ -2290,6 +2326,18 @@ def _resolve_tool_ring_vk(runtime) -> int:
     return VK_TAB
 
 
+def _scale_template_xy(image: Frame, fx: float, fy: float) -> Frame:
+    """按独立横纵倍率缩放模板，用于匹配 16:10 纵向压缩与 21:9 横向压缩后的 UI 图标。"""
+    if abs(fx - 1.0) < 1e-4 and abs(fy - 1.0) < 1e-4:
+        return image
+    th, tw = image.shape[:2]
+    target = (max(1, int(round(tw * fx))), max(1, int(round(th * fy))))
+    if target == (tw, th):
+        return image
+    interp = cv2.INTER_AREA if (fx < 1.0 or fy < 1.0) else cv2.INTER_CUBIC
+    return np.ascontiguousarray(cv2.resize(image, target, interpolation=interp))
+
+
 class TreeChoppingVision:
     """Fast OpenCV HUD & tool-wheel matcher for the axe tool in normalized `1280x720`."""
 
@@ -2298,13 +2346,22 @@ class TreeChoppingVision:
         image_root: Path = RESOURCE / "image" / "exploration",
         fishing_image_root: Path = RESOURCE / "image" / "fishing",
         profile: DisplayProfile = DisplayProfile.WINDOWED,
+        *,
+        horizontal_scale_fn: Callable[[], float] | None = None,
+        vertical_scale_fn: Callable[[], float] | None = None,
     ):
         self._image_root = image_root
         self._fishing_image_root = fishing_image_root
         self._fullscreen = profile == DisplayProfile.FULLSCREEN
+        self._horizontal_scale_fn = horizontal_scale_fn
+        self._vertical_scale_fn = vertical_scale_fn
         self._tool_tab: Frame | None = None
+        self._axe_action_raw: Frame | None = None
         self._axe_action_templates: list[Frame] = []
         self._wheel_axe_mask: Frame | None = None
+        self._tool_tab_cache: dict[tuple[float, float], Frame] = {}
+        self._axe_action_cache: dict[tuple[float, float], list[Frame]] = {}
+        self._wheel_axe_cache: dict[tuple[float, float], Frame] = {}
         self._load_templates()
 
     @staticmethod
@@ -2328,6 +2385,7 @@ class TreeChoppingVision:
     def _load_templates(self) -> None:
         self._tool_tab = self._load_bgr_path(self._fishing_image_root / "tool_tab.png")
         axe_action = self._load_gray_path(self._image_root / "axe_action_icon.png")
+        self._axe_action_raw = axe_action
         if axe_action is not None:
             scales = ROD_ACTION_SCALES if self._fullscreen else (1.0,)
             self._axe_action_templates = [
@@ -2337,6 +2395,64 @@ class TreeChoppingVision:
                 for scale in scales
             ]
         self._wheel_axe_mask = self._load_gray_path(self._image_root / "wheel_axe_icon.png")
+
+    def _resolve_scales(self, runtime: object = None) -> tuple[float, float]:
+        """解析当前帧的横纵缩放比例，优先读取 runtime 实时捕获值，兼容未手动切换画面配置的 16:10/21:9。"""
+        h_raw = getattr(runtime, "capture_horizontal_scale", None) if runtime is not None else None
+        if h_raw is None and self._horizontal_scale_fn is not None:
+            h_raw = self._horizontal_scale_fn()
+        v_raw = getattr(runtime, "capture_vertical_scale", None) if runtime is not None else None
+        if v_raw is None and self._vertical_scale_fn is not None:
+            v_raw = self._vertical_scale_fn()
+        h_scale = 1.0 if h_raw is None else max(0.4, min(1.0, float(h_raw)))
+        v_scale = 1.0 if v_raw is None else clamp_vertical_scale(float(v_raw))
+        return (h_scale, v_scale)
+
+    def _scaled_tool_tab(self, h_scale: float, v_scale: float) -> Frame | None:
+        if self._tool_tab is None:
+            return None
+        key = (round(h_scale, 3), round(v_scale, 3))
+        if key == (1.0, 1.0):
+            return self._tool_tab
+        cached = self._tool_tab_cache.get(key)
+        if cached is None:
+            cached = _scale_template_xy(self._tool_tab, key[0], key[1])
+            self._tool_tab_cache[key] = cached
+        return cached
+
+    def _scaled_axe_templates(self, h_scale: float, v_scale: float) -> list[Frame]:
+        if not self._axe_action_templates:
+            return []
+        key = (round(h_scale, 3), round(v_scale, 3))
+        if key == (1.0, 1.0):
+            return self._axe_action_templates
+        cached = self._axe_action_cache.get(key)
+        if cached is not None:
+            return cached
+        raw = self._axe_action_raw
+        if raw is None:
+            return self._axe_action_templates
+        # 16:10 下同时保留精确纵向压缩模板与多尺度兜底，兼容不同缩放模式下的 UI 渲染。
+        scales = ROD_ACTION_SCALES if (self._fullscreen or v_scale < 0.98) else (1.0,)
+        built: list[Frame] = [_scale_template_xy(raw, key[0], key[1])]
+        for s in scales:
+            cand = _scale_template_xy(raw, s * key[0], s)
+            if not any(cand.shape == prev.shape for prev in built):
+                built.append(cand)
+        self._axe_action_cache[key] = built
+        return built
+
+    def _scaled_wheel_axe(self, h_scale: float, v_scale: float) -> Frame | None:
+        if self._wheel_axe_mask is None:
+            return None
+        key = (round(h_scale, 3), round(v_scale, 3))
+        if key == (1.0, 1.0):
+            return self._wheel_axe_mask
+        cached = self._wheel_axe_cache.get(key)
+        if cached is None:
+            cached = _scale_template_xy(self._wheel_axe_mask, key[0], key[1])
+            self._wheel_axe_cache[key] = cached
+        return cached
 
     @property
     def tool_tab_ready(self) -> bool:
@@ -2354,18 +2470,19 @@ class TreeChoppingVision:
         """Confirm bottom-right `Tab` tool badge is visible (3D idle HUD active)."""
         if frame is None or frame.ndim != 3:
             return False
-        v_scale = float(getattr(runtime, "capture_vertical_scale", 1.0)) if runtime is not None else 1.0
-        rx, ry, rw, rh = scale_bottom_anchored_roi(TOOL_TAB_ROI, v_scale, pad_y=16)
+        h_scale, v_scale = self._resolve_scales(runtime)
+        rx, ry, rw, rh = scale_bottom_anchored_roi(hud_roi(TOOL_TAB_ROI, h_scale), v_scale, pad_y=16)
         crop = frame[ry : ry + rh, rx : rx + rw]
-        if crop.size and self._tool_tab is not None:
-            th, tw = self._tool_tab.shape[:2]
+        tpl = self._scaled_tool_tab(h_scale, v_scale)
+        if crop.size and tpl is not None:
+            th, tw = tpl.shape[:2]
             if crop.shape[0] >= th and crop.shape[1] >= tw:
-                cc_map = cv2.matchTemplate(crop, self._tool_tab, cv2.TM_CCOEFF_NORMED)
+                cc_map = cv2.matchTemplate(crop, tpl, cv2.TM_CCOEFF_NORMED)
                 _, cc_val, _, max_loc = cv2.minMaxLoc(cc_map)
                 if float(cc_val) >= TOOL_TAB_CC_THRESHOLD:
                     lx, ly = int(max_loc[0]), int(max_loc[1])
                     patch = crop[ly : ly + th, lx : lx + tw]
-                    sq = 1.0 - float(cv2.matchTemplate(patch, self._tool_tab, cv2.TM_SQDIFF_NORMED)[0, 0])
+                    sq = 1.0 - float(cv2.matchTemplate(patch, tpl, cv2.TM_SQDIFF_NORMED)[0, 0])
                     if sq >= TOOL_TAB_SQ_THRESHOLD:
                         return True
         if runtime is not None and callable(getattr(runtime, "ocr", None)):
@@ -2380,11 +2497,14 @@ class TreeChoppingVision:
         *,
         roi: tuple[int, int, int, int] = ROD_ACTION_ROI,
         min_brightness: int = 195,
+        runtime=None,
     ) -> float:
         """Match the bottom-right white axe action silhouette."""
         if frame is None or frame.ndim != 3 or not self._axe_action_templates:
             return 0.0
-        rx, ry, rw, rh = roi
+        h_scale, v_scale = self._resolve_scales(runtime)
+        templates = self._scaled_axe_templates(h_scale, v_scale)
+        rx, ry, rw, rh = scale_bottom_anchored_roi(hud_roi(roi, h_scale), v_scale, pad_y=12)
         crop = frame[ry : ry + rh, rx : rx + rw]
         if not crop.size:
             return 0.0
@@ -2399,7 +2519,7 @@ class TreeChoppingVision:
             return max(
                 (
                     float(cv2.matchTemplate(mask, tpl, cv2.TM_CCOEFF_NORMED).max())
-                    for tpl in self._axe_action_templates
+                    for tpl in templates
                     if tpl.shape[0] <= h and tpl.shape[1] <= w
                 ),
                 default=0.0,
@@ -2427,20 +2547,23 @@ class TreeChoppingVision:
         """Return True when the bottom-right HUD shows the axe as the active tool."""
         if frame is None:
             return False
-        if self.axe_action_score(frame) >= AXE_ACTION_CC_THRESHOLD:
+        if self.axe_action_score(frame, runtime=runtime) >= AXE_ACTION_CC_THRESHOLD:
             return True
         return (
             self.is_tool_visible(frame, runtime=runtime)
-            and self.axe_action_score(frame, min_brightness=DIM_ROD_MIN_BRIGHTNESS) >= DIM_ROD_CC_THRESHOLD
+            and self.axe_action_score(frame, min_brightness=DIM_ROD_MIN_BRIGHTNESS, runtime=runtime)
+            >= DIM_ROD_CC_THRESHOLD
         )
 
-    def find_wheel_axe_slot(self, frame: Frame | None) -> tuple[int, int] | None:
+    def find_wheel_axe_slot(self, frame: Frame | None, *, runtime=None) -> tuple[int, int] | None:
         """Locate the axe slot center `(x, y)` inside an open `Tab` radial tool wheel."""
-        if frame is None or frame.ndim != 3 or self._wheel_axe_mask is None:
+        h_scale, v_scale = self._resolve_scales(runtime)
+        wheel_tpl = self._scaled_wheel_axe(h_scale, v_scale)
+        if frame is None or frame.ndim != 3 or wheel_tpl is None:
             return None
         rx, ry, rw, rh = WHEEL_SEARCH_ROI
         crop = frame[ry : ry + rh, rx : rx + rw]
-        th, tw = self._wheel_axe_mask.shape[:2]
+        th, tw = wheel_tpl.shape[:2]
         if crop.shape[0] < th or crop.shape[1] < tw:
             return None
         hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
@@ -2449,7 +2572,7 @@ class TreeChoppingVision:
         glyph_mask = ((hsv[:, :, 2] < 135) & (bright_dil > 0)).astype(np.uint8) * 255
         if int(np.count_nonzero(glyph_mask)) < 120:
             return None
-        res = cv2.matchTemplate(glyph_mask, self._wheel_axe_mask, cv2.TM_CCOEFF_NORMED)
+        res = cv2.matchTemplate(glyph_mask, wheel_tpl, cv2.TM_CCOEFF_NORMED)
         _, max_val, _, max_loc = cv2.minMaxLoc(res)
         if float(max_val) < WHEEL_AXE_CC_THRESHOLD:
             return None
@@ -2515,7 +2638,7 @@ def ensure_axe_equipped(
         if callable(getattr(runtime, "find_text", None)):
             if runtime.find_text(("工具焕新", "工具换新"), roi=WHEEL_BADGE_ROI, frame=img) is not None:
                 return True
-        return vision.find_wheel_axe_slot(img) is not None
+        return vision.find_wheel_axe_slot(img, runtime=runtime) is not None
 
     def _axe_highlighted(img: Frame | None, slot_xy: tuple[int, int]) -> bool:
         if img is None:
@@ -2555,7 +2678,7 @@ def ensure_axe_equipped(
                 wheel_opened = True
 
             if wheel_opened:
-                detected_slot = vision.find_wheel_axe_slot(wheel_frame)
+                detected_slot = vision.find_wheel_axe_slot(wheel_frame, runtime=runtime)
                 if detected_slot is not None:
                     slot_xy = detected_slot
 

@@ -481,6 +481,77 @@ class LineRouteVisionTests(unittest.TestCase):
         self.assertAlmostEqual(view.rail_x, OX, delta=3.0)
         self.assertGreater(view.ahead_px, 300.0)
 
+    def test_day_shaded_pale_and_overcast_task_tiles_are_detected_without_false_positives(self) -> None:
+        # 白天树冠阴影（V < 130）、阴天偏淡（S < 70）以及整体阴雨暗光下相对路土更亮的沙土砖都能识别，
+        # 同时继续排除草地、阴影耕种土路、树干与冷灰广场。
+        def hsv_bgr(h: int, s: int, v: int) -> tuple[int, int, int]:
+            return tuple(int(c) for c in cv2.cvtColor(np.uint8([[[h, s, v]]]), cv2.COLOR_HSV2BGR)[0, 0])
+
+        # 1. 晴天正午，路在阳光下，两侧沙土砖分别处于树冠阴影（V=104）与偏淡漫反射（S=58）下。
+        frame_day = np.full((720, 1280, 3), hsv_bgr(46, 175, 115), np.uint8)
+        cv2.rectangle(frame_day, (OX - 32, 60), (OX + 32, 700), hsv_bgr(16, 168, 148), -1)  # 晴天耕种土路
+        cv2.rectangle(frame_day, (OX - 5, 60), (OX + 5, 700), hsv_bgr(20, 20, 240), -1)  # 白线
+        cv2.rectangle(frame_day, (OX - 138, OY - 130), (OX - 62, OY - 74), hsv_bgr(18, 112, 104), -1)  # 树影沙土砖
+        cv2.rectangle(frame_day, (OX + 62, OY - 130), (OX + 138, OY - 74), hsv_bgr(16, 58, 132), -1)  # 偏淡沙土砖
+        cv2.rectangle(frame_day, (OX + 62, OY + 40), (OX + 138, OY + 96), hsv_bgr(10, 154, 86), -1)  # 树干色调（排除）
+        try:
+            set_line_light(line_light(11.0))
+            view_day = observe_line_route(frame_day)
+            self.assertEqual(sorted(t.side for t in view_day.side_tiles()), ["east", "west"])
+            self.assertIsNotNone(view_day.soil_sv)
+
+            # 2. 阴雨天/气象钟偏差导致白天画面整体偏暗（soil_v=70 <= 85），启用同帧相对土路对比兜底。
+            frame_dark = np.full((720, 1280, 3), hsv_bgr(52, 170, 62), np.uint8)
+            cv2.rectangle(frame_dark, (OX - 32, 60), (OX + 32, 700), hsv_bgr(14, 150, 70), -1)  # 偏暗耕种土路
+            cv2.rectangle(frame_dark, (OX - 5, 60), (OX + 5, 700), hsv_bgr(25, 25, 210), -1)  # 白线
+            cv2.rectangle(frame_dark, (OX - 138, OY - 130), (OX - 62, OY - 74), hsv_bgr(9, 102, 102), -1)  # 暗暖沙土
+            cv2.rectangle(frame_dark, (OX + 62, OY - 130), (OX + 138, OY - 74), hsv_bgr(135, 28, 135), -1)  # 冷灰广场（排除）
+            view_dark = observe_line_route(frame_dark)
+            self.assertEqual([t.side for t in view_dark.side_tiles()], ["west"])
+        finally:
+            set_line_light(LineLight())
+
+    def test_partial_occluded_zoomed_and_contiguous_sand_tiles_are_extracted(self) -> None:
+        # 覆盖：半遮挡小面积砖（~950px）、外侧被遮挡仅露内缘的砖、轻度拉近放大砖、同侧连续沙土带切分，
+        # 以及大片裸地被拒绝并记录诊断摘要。
+        def hsv_bgr(h: int, s: int, v: int) -> tuple[int, int, int]:
+            return tuple(int(c) for c in cv2.cvtColor(np.uint8([[[h, s, v]]]), cv2.COLOR_HSV2BGR)[0, 0])
+
+        sand = hsv_bgr(19, 124, 165)
+
+        def base_frame() -> np.ndarray:
+            f = np.full((720, 1280, 3), hsv_bgr(45, 180, 110), np.uint8)
+            cv2.rectangle(f, (OX - 32, 60), (OX + 32, 700), hsv_bgr(16, 165, 130), -1)
+            cv2.rectangle(f, (OX - 5, 60), (OX + 5, 700), hsv_bgr(20, 18, 240), -1)
+            return f
+
+        try:
+            set_line_light(line_light(11.0))
+
+            # 1. 半遮挡小砖（36x28 = 1008px）+ 外侧被遮挡仅露内缘的砖（x 640+16..640+64，质心 off=+40，外缘 +64）。
+            f1 = base_frame()
+            cv2.rectangle(f1, (OX - 122, OY - 130), (OX - 86, OY - 102), sand, -1)
+            cv2.rectangle(f1, (OX + 16, OY - 130), (OX + 64, OY - 94), sand, -1)
+            v1 = observe_line_route(f1)
+            self.assertEqual(sorted(t.side for t in v1.side_tiles()), ["east", "west"])
+
+            # 2. 轻度拉近镜头（单砖 144x104，中心 off=+140）仍可识别；大片沙地（260x140）被拒绝并记录 big。
+            f2 = base_frame()
+            cv2.rectangle(f2, (OX + 68, OY - 160), (OX + 212, OY - 56), sand, -1)
+            cv2.rectangle(f2, (OX - 310, OY - 160), (OX - 50, OY - 20), sand, -1)
+            v2 = observe_line_route(f2)
+            self.assertEqual([t.side for t in v2.side_tiles()], ["east"])
+            self.assertTrue(any(r[0] == "big" for r in v2.rejected_task_blobs), v2.rejected_task_blobs)
+
+            # 3. 同侧三块沙土砖紧挨连成一条纵向沙土带（宽 80、高 225）：按单格高度切分成 3 块侧砖。
+            f3 = base_frame()
+            cv2.rectangle(f3, (OX + 60, OY - 240), (OX + 140, OY - 15), sand, -1)
+            v3 = observe_line_route(f3)
+            east_tiles = [t for t in v3.side_tiles() if t.side == "east"]
+            self.assertEqual(len(east_tiles), 3, east_tiles)
+        finally:
+            set_line_light(LineLight())
+
 
 
 _SPURS = {(-1, -2): (-2, -2), (1, -3): (2, -3), (-1, -5): (-2, -5), (1, -5): (2, -5), (1, -8): (2, -8)}
@@ -848,6 +919,52 @@ class LineRouteLoopTests(unittest.TestCase):
         self.assertFalse(res.succeeded)
         self.assertEqual(res.stop_reason, "no_start_line")
         self.assertTrue(any("耕种土路" in m and "绿茵场" in m for m in world.logs), world.logs)
+
+    def test_contiguous_same_side_task_tiles_are_each_chopped_once(self) -> None:
+        # 玩家把同侧相邻两棵树的原始沙土路紧挨铺成一条连续带时，仍应切分并逐棵砍倒。
+        spurs = {(1, -2): (2, -2), (1, -3): (2, -3), (-1, -5): (-2, -5)}
+        cells = {**_straight(8), **{sp: "chop" for sp in spurs}}
+        world = _line_world(cells, spurs)
+        records = _install_swing_recorder(world)
+        res = self._run(world)
+        self._assert_done(res, world, 3, (0, -7))
+        _assert_each_spur_chopped_once_facing_it(self, records, spurs)
+
+    def test_single_clear_sighting_before_canopy_occlusion_is_still_chopped(self) -> None:
+        # 砖在接近途中仅清晰露出 1 帧（大面积，hits == 1），随后在脚边行被树冠遮挡时仍能精准进站砍树。
+        spurs = {(-1, -2): (-2, -2), (1, -5): (2, -5)}
+        cells = {**_straight(8), **{sp: "chop" for sp in spurs}}
+        world = _line_world(cells, spurs)
+        raw_capture = world.capture
+        ox, oy = PLAYER_TILE_CENTER_XY
+        seen_count = [0]
+
+        def _capture() -> np.ndarray:
+            frame = raw_capture()
+            sx = int(round(ox + (1.0 - world.wx) * 100))
+            sy = int(round(oy + (-5.0 - world.wy) * 75))
+            if -120 <= sy - oy < -40:
+                seen_count[0] += 1
+                if seen_count[0] > 1:
+                    cv2.rectangle(frame, (sx - 60, sy - 45), (sx + 60, sy + 45), (62, 122, 75), -1)
+            elif -40 <= sy - oy <= 90 or sy - oy < -120:
+                cv2.rectangle(frame, (sx - 60, sy - 45), (sx + 60, sy + 45), (62, 122, 75), -1)
+            return frame
+
+        world.capture = _capture  # type: ignore[method-assign]
+        records = _install_swing_recorder(world)
+        res = self._run(world)
+        self._assert_done(res, world, 2, (0, -7))
+        _assert_each_spur_chopped_once_facing_it(self, records, spurs)
+        self.assertEqual(seen_count[0], 1)
+        self.assertTrue(any("按之前看到的位置进站" in m for m in world.logs), world.logs[-10:])
+
+    def test_zero_chop_route_end_logs_actionable_troubleshooting_hint(self) -> None:
+        # 整条白线路旁没有原始沙土路时，走到终点后应输出具体的排障提示。
+        world = _line_world(_straight(5), {})
+        res = self._run(world)
+        self._assert_done(res, world, 0, (0, -4))
+        self.assertTrue(any("原始沙土路" in m and "开发模式" in m for m in world.logs), world.logs)
 
 
 class CornerTrackingTests(unittest.TestCase):

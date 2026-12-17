@@ -60,6 +60,13 @@ from .tree_chopping import TreeChoppingResult
 # west tile still read there; the east ones, seen twice on approach, were never chopped).
 SEEN_TILE_MIN_HITS: int = 2
 SEEN_TILE_MAX_MISSES: int = 3
+# 提前扩大视野收录范围与减速区间，避免高速巡航单步跨过脚边行或仅见 1 帧就进入树冠遮挡区而漏砍。
+SEEN_TILE_MIN_DY_PX: float = -340.0
+SEEN_TILE_APPROACH_DY_PX: float = 210.0
+SEEN_TILE_STRONG_AREA_PX: int = 2000
+SEEN_SINGLE_MAX_MISSES: int = 2
+# 仅单帧见过的遮挡砖无法再闭环对行，需预测更贴近脚边行（>= -6px）再进站，避免步速初值偏大时提前半格挥斧。
+SEEN_SINGLE_READY_DY_PX: float = 6.0
 
 __all__ = ["run_line_route", "_landmark_progress", "_track_corner"]
 
@@ -71,6 +78,7 @@ class _SeenTile:
     pred_dy: float
     hits: int = 1
     misses: int = 0
+    max_area: int = 0
 
 
 def _track_seen_tiles(
@@ -97,16 +105,17 @@ def _track_seen_tiles(
             s.pred_dx, s.pred_dy = fresh[best].dx, fresh[best].dy
             s.hits += 1
             s.misses = 0
+            s.max_area = max(s.max_area, int(fresh[best].area_px))
         else:
             s.misses += 1
-        if s.misses > SEEN_TILE_MAX_MISSES or not -260.0 <= s.pred_dy <= tc.SIDE_READY_BEHIND_DY_PX:
+        if s.misses > SEEN_TILE_MAX_MISSES or not SEEN_TILE_MIN_DY_PX <= s.pred_dy <= tc.SIDE_READY_BEHIND_DY_PX:
             continue
         if any(math.hypot(m.pred_dx - s.pred_dx, m.pred_dy - s.pred_dy) <= match_px for m in chopped):
             continue
         kept.append(s)
     for idx, t in enumerate(fresh):
-        if idx not in used and t.side in ("west", "east") and -260.0 <= t.dy <= tc.SIDE_READY_BEHIND_DY_PX:
-            kept.append(_SeenTile(t.side, t.dx, t.dy))
+        if idx not in used and t.side in ("west", "east") and SEEN_TILE_MIN_DY_PX <= t.dy <= tc.SIDE_READY_BEHIND_DY_PX:
+            kept.append(_SeenTile(t.side, t.dx, t.dy, max_area=int(t.area_px)))
     seen[:] = kept
 
 
@@ -129,6 +138,17 @@ def _trusted_tiles(fresh: list[ForwardChopTile], seen: list[_SeenTile]) -> list[
     return out
 
 
+def _seen_tile_confident(s: _SeenTile) -> bool:
+    """判断被遮挡的记忆任务砖是否足够可信：累计见过至少 2 帧，或近 2 步内刚清晰见过大面积砖块。"""
+    return s.hits >= SEEN_TILE_MIN_HITS or (
+        s.misses <= SEEN_SINGLE_MAX_MISSES and s.max_area >= SEEN_TILE_STRONG_AREA_PX
+    )
+
+
+def _seen_tile_ready_min_dy(s: _SeenTile) -> float:
+    return -tc.SIDE_READY_DY_PX if s.hits >= SEEN_TILE_MIN_HITS else -SEEN_SINGLE_READY_DY_PX
+
+
 def _hidden_ready_tile(seen: list[_SeenTile]) -> ForwardChopTile | None:
     """A tile seen on the way, hidden now, expected on the feet row: chop it where it should be."""
     ox, oy = PLAYER_TILE_CENTER_XY
@@ -136,14 +156,39 @@ def _hidden_ready_tile(seen: list[_SeenTile]) -> ForwardChopTile | None:
         s
         for s in seen
         if s.misses > 0
-        and s.hits >= SEEN_TILE_MIN_HITS
-        and -tc.SIDE_READY_DY_PX <= s.pred_dy <= tc.SIDE_READY_BEHIND_DY_PX
+        and _seen_tile_confident(s)
+        and _seen_tile_ready_min_dy(s) <= s.pred_dy <= tc.SIDE_READY_BEHIND_DY_PX
     ]
     if not here:
         return None
     s = min(here, key=lambda t: abs(t.pred_dy))
     cx, cy = float(ox) + s.pred_dx, float(oy) + s.pred_dy
     return ForwardChopTile((cx, cy), s.pred_dx, s.pred_dy, s.side, 0, int(cx) - 50, int(cx) + 50)
+
+
+def _zero_chop_hint(rejected_counts: dict[str, int], last_soil_sv: tuple[float, float] | None) -> str:
+    """整趟白线走完但 0 砍树时，结合滤除统计输出可操作的自查提示。"""
+    hints: list[str] = []
+    if rejected_counts.get("big", 0) > 0:
+        hints.append("画面中出现过尺寸偏大的沙土色块（可能镜头滚轮拉得过近，或沙土砖与大片沙地/裸土连成一片）")
+    if rejected_counts.get("off", 0) > 0:
+        hints.append("沙土色块距离白线偏远（请确认「原始沙土路」紧贴耕种土路白线两侧，中间没有空格）")
+    if rejected_counts.get("small", 0) > 0 and not hints:
+        hints.append("路侧沙土色块面积偏小（可能被树冠或阴影遮挡过多）")
+    if not hints:
+        hints.append(
+            "全程未在白线两侧识别到「原始沙土路」砍树点（请确认白线紧邻两侧已铺原始沙土路、"
+            "并核对「游戏日照设置」与游戏内气象钟一致）"
+        )
+    soil_note = (
+        f"；脚下土路采样 S={last_soil_sv[0]:.0f}/V={last_soil_sv[1]:.0f}"
+        if last_soil_sv is not None
+        else ""
+    )
+    return (
+        f"提示：本次沿白线走完全程但未触发砍树——{'；'.join(hints)}{soil_note}。"
+        "若铺法无误，可在「设置 → 调试」开启开发模式重跑后导出日志截图进一步定位。"
+    )
 
 
 def run_line_route(
@@ -301,6 +346,8 @@ def run_line_route(
 
         memories: list[tc._ChopMemory] = []
         seen_tiles: list[_SeenTile] = []
+        rejected_counts: dict[str, int] = {}
+        last_soil_sv: tuple[float, float] | None = start.view.soil_sv
         loop_idx = 0
         tc._reset_trace_sequence()
         tree_cap = max(0, int(max_trees))
@@ -374,14 +421,29 @@ def run_line_route(
                     rail_followed = state.rail_shift
             fresh_tiles = tc._track_chop_memories(memories, list(view.tiles), state.progress_px)
             _track_seen_tiles(seen_tiles, fresh_tiles, state.progress_px, memories)
+            if view.soil_sv is not None:
+                last_soil_sv = view.soil_sv
+            for reason, _, _, _, _ in view.rejected_task_blobs:
+                rejected_counts[reason] = rejected_counts.get(reason, 0) + 1
 
             loop_idx += 1
             tc._save_trace_step(loop_idx, frame)
+            reject_note = (
+                f" 滤除砖={list(view.rejected_task_blobs)}"
+                if not fresh_tiles and view.rejected_task_blobs
+                else ""
+            )
+            soil_note = (
+                f" 土SV=({view.soil_sv[0]:.0f},{view.soil_sv[1]:.0f})"
+                if view.soil_sv is not None
+                else ""
+            )
             runtime.log(
                 f"#{loop_idx:03d} 步{nav.grid_steps} {_view_log(view)} "
                 f"终点dy={'-' if nav.end_dy is None else f'{nav.end_dy:+.0f}'} "
                 f"拐角={'-' if nav.corner is None else f'{nav.corner.side[0].upper()}{nav.corner.dy:+.0f}'} "
-                f"新砖={[(t.side, round(t.dx), round(t.dy)) for t in fresh_tiles]} 记忆={len(memories)} "
+                f"新砖={[(t.side, round(t.dx), round(t.dy)) for t in fresh_tiles]} 记忆={len(memories)}"
+                f"{reject_note}{soil_note} "
                 f"速度={nav.fwd_speed:.0f}{f' 记忆随路平移={rail_followed:+.0f}' if rail_followed else ''} "
                 f"感知={(time.perf_counter() - t_loop) * 1000.0:.0f}ms",
                 detail=True,
@@ -423,11 +485,15 @@ def run_line_route(
             # A piece of a tile seen once may be a sand-coloured scrap: it only slows the step onto its row.
             ready_tile, _ = tc._select_ready_side_tile(_trusted_tiles(fresh_tiles, seen_tiles))
             _, approach_dy = tc._select_ready_side_tile(fresh_tiles)
+            # 扩大提前对行窗口至 210px，避免高速巡航单步跨入遮挡区或直接越过任务砖。
+            for t in fresh_tiles:
+                if t.side in ("west", "east") and (-SEEN_TILE_APPROACH_DY_PX <= t.dy < -tc.SIDE_READY_DY_PX):
+                    approach_dy = t.dy if approach_dy is None else max(approach_dy, t.dy)
             for s in seen_tiles:
                 if (
                     s.misses > 0
-                    and s.hits >= SEEN_TILE_MIN_HITS
-                    and (-tc.SIDE_APPROACH_DY_PX <= s.pred_dy < -tc.SIDE_READY_DY_PX)
+                    and _seen_tile_confident(s)
+                    and (-SEEN_TILE_APPROACH_DY_PX <= s.pred_dy < _seen_tile_ready_min_dy(s))
                 ):
                     approach_dy = s.pred_dy if approach_dy is None else max(approach_dy, s.pred_dy)
             if ready_tile is None:
@@ -541,6 +607,8 @@ def run_line_route(
                 tc._save_trace_snapshot("03_route_end", frame)
                 runtime.log(f"终点判定：{_view_log(view)}", detail=True)
                 runtime.log(f"已沿白线走到路线终点，自动砍树完成（共完成 {trees_chopped} 处砍树点）。")
+                if trees_chopped == 0:
+                    runtime.log(_zero_chop_hint(rejected_counts, last_soil_sv))
                 return TreeChoppingResult(True, trees_chopped, nav.grid_steps, food_eaten, "route_end")
 
         if runtime.stopped:
