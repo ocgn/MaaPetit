@@ -173,6 +173,10 @@ TASK_PARTIAL_MIN_FILL = 0.45  # Of its box: a tile's piece is a solid patch, not
 # Only ahead of and at the feet row, where the route still looks for tiles; further behind the pieces are lit
 # plaza stones and the like (12-12 21:03: two such ~670 px pieces 250 px behind the feet).
 TASK_PARTIAL_MAX_DY = 80.0
+# AI 语义分割（chop_tile_seg）本身已排除草地/花朵/石板杂色，允许收录被密树冠盖剩一角的沙土砖以提前减速对行。
+TASK_AI_PARTIAL_MIN_AREA_PX = 260
+TASK_AI_PARTIAL_MIN_SIDE_PX = 16
+TASK_AI_PARTIAL_MAX_DY = 145.0
 # 单块砖最大外接框与面积：兼容镜头略微拉近，同时继续挡住满屏天空与大片裸地。
 TASK_MAX_BOX_PX = (160, 120)
 TASK_MAX_AREA_PX = 19200
@@ -1189,19 +1193,23 @@ def _extract_task_tiles(
         ):
             rejected.append((reason, area_px, bw_px, bh_px, int(round(off_px))))
 
+    partial_min_area = TASK_AI_PARTIAL_MIN_AREA_PX if using_ai else TASK_PARTIAL_MIN_AREA_PX
+    partial_min_side = TASK_AI_PARTIAL_MIN_SIDE_PX if using_ai else TASK_PARTIAL_MIN_SIDE_PX
+    partial_max_dy = TASK_AI_PARTIAL_MAX_DY if using_ai else TASK_PARTIAL_MAX_DY
+
     for i in range(1, n):
         bx, by, bw, bh, area = (int(v) for v in stats[i, :5])
         cx, cy = float(cents[i][0]), float(cents[i][1])
         x_line = leg_x(cy) if leg_x is not None else float(ox)
         off = cx - x_line
 
-        if area < TASK_PARTIAL_MIN_AREA_PX:
+        if area < partial_min_area:
             _record_reject("small", area, bw, bh, off)
             continue
         partial = area < TASK_MIN_AREA_PX
         if partial and (
             (not using_ai and lighting == "dusk")
-            or min(bw, bh) < TASK_PARTIAL_MIN_SIDE_PX
+            or min(bw, bh) < partial_min_side
             or area < TASK_PARTIAL_MIN_FILL * bw * bh
         ):
             _record_reject("small", area, bw, bh, off)
@@ -1271,7 +1279,7 @@ def _extract_task_tiles(
             _record_reject("big", area, bw, bh, off)
             continue
 
-        if partial and cy - float(oy) > TASK_PARTIAL_MAX_DY:
+        if partial and cy - float(oy) > partial_max_dy:
             _record_reject("small", area, bw, bh, off)
             continue
 

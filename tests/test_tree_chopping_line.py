@@ -1315,3 +1315,143 @@ class PartialTileTrustTests(unittest.TestCase):
         second = tile(-10.0, 800)
         _track_seen_tiles(seen, [second], 100.0, [])  # Walked 100 px: the same piece, now on the feet row.
         self.assertEqual(_trusted_tiles([second], seen), [second])
+
+    def test_ai_partial_tile_accepts_canopy_sliver_while_cv_keeps_strict_floor(self) -> None:
+        from maapetit.agent.chop_tile_ai import ChopTileSegResult
+        from maapetit.agent.inland_ai import InlandSegResult
+        from maapetit.agent.tree_chopping_line import (
+            LineLight,
+            observe_line_route,
+            set_line_light,
+            set_line_segmenter,
+            set_tile_segmenter,
+        )
+
+        # 构造复现 12-17 12:57 日志的 300~403px 树冠漏角沙土块（19×20 = 380px，距白线右侧 +74px）
+        frame = np.full((720, 1280, 3), 24, dtype=np.uint8)
+        line_mask = np.zeros((720, 1280), dtype=np.uint8)
+        line_mask[100:680, 632:648] = 255
+        empty_mask = np.zeros((720, 1280), dtype=np.uint8)
+        tile_mask = np.zeros((720, 1280), dtype=np.uint8)
+        tile_mask[390:410, 704:723] = 255  # 19×20 = 380 px，在脚前方 dy=-50, dx=+73
+
+        class _LineStub:
+            def segment(self, _bgr):
+                return InlandSegResult(
+                    white_line_mask=line_mask,
+                    water_mask=empty_mask,
+                    white_line_px=int(np.count_nonzero(line_mask)),
+                    water_px=0,
+                    soil_mask=empty_mask,
+                    soil_px=0,
+                )
+
+        class _TileStub:
+            def segment(self, _bgr):
+                return ChopTileSegResult(tile_mask=tile_mask, tile_px=int(np.count_nonzero(tile_mask)))
+
+        prev_light = LineLight()
+        try:
+            set_line_light(LineLight(sun=0.92, dusk=False))
+            set_line_segmenter(_LineStub())
+            set_tile_segmenter(_TileStub())
+            view = observe_line_route(frame)
+            self.assertEqual(len(view.tiles), 1)
+            self.assertEqual(view.tiles[0].side, "east")
+            self.assertEqual(view.tiles[0].area_px, 380)
+        finally:
+            set_line_light(prev_light)
+            set_line_segmenter(None)
+            set_tile_segmenter(None)
+
+    def test_recover_passed_side_tile_picks_newly_exposed_whole_tile_behind_feet(self) -> None:
+        from maapetit.agent.action.tree_chopping_line_route import _SeenTile, _recover_passed_side_tile
+        from maapetit.agent.tree_chopping_line import TASK_MIN_AREA_PX
+        from maapetit.agent.tree_chopping_vision import ForwardChopTile
+
+        def tile(dy: float, area: int, side: str = "east") -> ForwardChopTile:
+            dx = 90.0 if side == "east" else -90.0
+            return ForwardChopTile((OX + dx, OY + dy), dx, dy, side, area, int(OX + dx - 30), int(OX + dx + 30))
+
+        # 复现 12-17 12:57 日志：刚走过树冠在 dy=+80 与 +120 露出的未砍整砖应被选中回砍，
+        # 单帧碎片与超出 155px 的远砖则忽略。
+        t_80 = tile(80.0, TASK_MIN_AREA_PX + 600)
+        t_120 = tile(120.0, TASK_MIN_AREA_PX + 600)
+        t_far = tile(190.0, TASK_MIN_AREA_PX + 600)
+        t_scrap = tile(95.0, 500)
+        self.assertEqual(_recover_passed_side_tile([t_far, t_120, t_80], []), t_80)
+        self.assertEqual(_recover_passed_side_tile([t_far, t_120], []), t_120)
+        # 刚转弯或刚起步（since_turn_px < dy）时禁止回砍，避免倒车跨过拐角或退到起点身后
+        self.assertIsNone(_recover_passed_side_tile([t_80], [], max_backtrack_px=30.0))
+        self.assertIsNone(_recover_passed_side_tile([t_far, t_scrap], []))
+        # 若半遮挡碎块已经连续 2 帧命中并可信，也允许在 (70, 155] 触发回砍
+        seen = [_SeenTile("east", 90.0, 95.0, hits=2, misses=0, max_area=500)]
+        self.assertEqual(_recover_passed_side_tile([t_scrap], seen), t_scrap)
+
+    def test_dense_canopy_trees_spaced_two_cells_apart_are_not_skipped(self) -> None:
+        from maapetit.agent.action import tree_chopping as tc
+        from maapetit.agent.action.tree_chopping_line_route import run_line_route
+        from maapetit.agent.tree_chopping_line import observe_line_route
+        from maapetit.agent.tree_chopping_vision import ForwardChopTile, TreeChoppingVision
+
+        # 模拟用户场景：树之间空两格（y=-2, -5, -8 共 3 棵树），且树冠严密盖住正前方沙土砖，
+        # 直到角色走过该树、砖块落在身后 dy=+78..+135 时才第一次完整露出，且倒车回树下后会再次被树冠遮挡。
+        cells = {(0, y): "path" for y in range(0, -11, -1)}
+        tree_ys = [-2.0, -5.0, -8.0]
+        world = _VirtualTileWorld(
+            cells,
+            start_xy=(0.0, 0.0),
+            axe_equipped=True,
+            enable_camera_yaw=True,
+            camera_yaw_deg=0.0,
+            route_style="line",
+        )
+        chopped_tree_ys: list[float] = []
+
+        def _occluded_observe(frame: np.ndarray):
+            base = observe_line_route(frame)
+            tiles = list(base.tiles)
+            for ty in tree_ys:
+                dy = (ty - world.wy) * 75.0
+                # 仅在走过树冠后（dy 在 +76..+150 之间）才露出整砖，模拟浓密秋叶树冠单向遮挡
+                if 76.0 <= dy <= 150.0:
+                    cx = float(OX) + 90.0
+                    cy = float(OY) + dy
+                    tiles.append(ForwardChopTile((cx, cy), 90.0, dy, "east", 2200, int(cx) - 35, int(cx) + 35))
+            return base.__class__(
+                **{
+                    **base.__dict__,
+                    "hidden_ahead": True,
+                    "tiles": tuple(sorted(tiles, key=lambda t: t.dy)),
+                }
+            )
+
+        def _fake_chop(*_a, **_kw):
+            # 记录实际挥斧时角色对齐到的最近树木 y 坐标
+            nearest = min(tree_ys, key=lambda ty: abs(ty - world.wy))
+            chopped_tree_ys.append(nearest)
+            return ("chopped", 0, None)
+
+        with (
+            patch.object(tc, "_execute_chop_and_pickup", side_effect=_fake_chop),
+            patch("maapetit.agent.action.tree_chopping_line_route.observe_line_route", side_effect=_occluded_observe),
+            patch("maapetit.agent.action.tree_chopping_line_route.ensure_axe_equipped", return_value=True),
+            patch("maapetit.agent.action.tree_chopping_line_route.CoastalSampleCollector.submit"),
+            patch("maapetit.agent.telemetry.record_task_metrics"),
+        ):
+            res = run_line_route(
+                world,  # type: ignore[arg-type]
+                world,  # type: ignore[arg-type]
+                TreeChoppingVision(),
+                chop_hold_s=3.5,
+                pickup_hold_s=1.0,
+                auto_eat=False,
+                align_camera=False,
+                max_trees=10,
+                max_grid_steps=40,
+                line_detector="cv",
+            )
+
+        self.assertTrue(res.succeeded)
+        self.assertEqual(res.trees_chopped, 3)
+        self.assertEqual(chopped_tree_ys, [-2.0, -5.0, -8.0])

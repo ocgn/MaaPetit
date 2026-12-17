@@ -67,6 +67,11 @@ SEEN_TILE_STRONG_AREA_PX: int = 2000
 SEEN_SINGLE_MAX_MISSES: int = 2
 # 仅单帧见过的遮挡砖无法再闭环对行，需预测更贴近脚边行（>= -6px）再进站，避免步速初值偏大时提前半格挥斧。
 SEEN_SINGLE_READY_DY_PX: float = 6.0
+# 浓密树冠下方的砍树点常在角色走过 1~2 格后才从下方完整露出：在已砍记忆保护距离（320px）以内，
+# 若侧后方 (70, 155] 首次出现未砍整砖，先倒车对行再进站砍树，避免跳过密植树木。
+SIDE_RECOVER_BEHIND_DY_PX: float = 155.0
+# 密树冠遮挡且前方未识别到目标砖时收窄单步盲冲时长，防止一步跨飞整棵树。
+CANOPY_MAX_STEP_S: float = 0.26
 
 __all__ = ["run_line_route", "_landmark_progress", "_track_corner"]
 
@@ -164,6 +169,28 @@ def _hidden_ready_tile(seen: list[_SeenTile]) -> ForwardChopTile | None:
     s = min(here, key=lambda t: abs(t.pred_dy))
     cx, cy = float(ox) + s.pred_dx, float(oy) + s.pred_dy
     return ForwardChopTile((cx, cy), s.pred_dx, s.pred_dy, s.side, 0, int(cx) - 50, int(cx) + 50)
+
+
+def _recover_passed_side_tile(
+    fresh: list[ForwardChopTile],
+    seen: list[_SeenTile],
+    *,
+    max_backtrack_px: float = SIDE_RECOVER_BEHIND_DY_PX,
+) -> ForwardChopTile | None:
+    """找出刚摆脱树冠遮挡、在侧后方 (70, min(155, max_backtrack_px)] 首次完整露出的未砍砍树点，供倒车回砍。"""
+    cap_dy = min(SIDE_RECOVER_BEHIND_DY_PX, float(max_backtrack_px))
+    if cap_dy <= tc.SIDE_READY_BEHIND_DY_PX:
+        return None
+    trusted = _trusted_tiles(fresh, seen)
+    passed = [
+        t
+        for t in trusted
+        if t.side in ("west", "east")
+        and tc.SIDE_READY_BEHIND_DY_PX < t.dy <= cap_dy
+    ]
+    if not passed:
+        return None
+    return min(passed, key=lambda t: t.dy)
 
 
 def _zero_chop_hint(rejected_counts: dict[str, int], last_soil_sv: tuple[float, float] | None) -> str:
@@ -504,6 +531,19 @@ def run_line_route(
                         "按之前看到的位置进站。",
                         detail=True,
                     )
+            if ready_tile is None:
+                # 仅在当前直段已实际走过对应距离（since_turn_px >= dy）时才回砍，防止倒车跨过拐角或退到起点身后。
+                ready_tile = _recover_passed_side_tile(
+                    fresh_tiles,
+                    seen_tiles,
+                    max_backtrack_px=nav.since_turn_px,
+                )
+                if ready_tile is not None:
+                    runtime.log(
+                        f"{'左' if ready_tile.side == 'west' else '右'}侧砍树点刚摆脱树冠露出"
+                        f"（dy={ready_tile.dy:+.0f}px），回退对行后进站砍树。",
+                        detail=True,
+                    )
             if ready_tile is not None:
                 outcome, eaten_spur, chopped_dx, chopped_dy = tc._execute_side_spur_chop_transaction(
                     runtime,
@@ -583,12 +623,19 @@ def run_line_route(
 
             # 3-5. Advance along the white line (corner / walk / end probe).
             extra_targets = (approach_dy,) if approach_dy is not None else ()
+            # 仅在无前方对行目标且画面存在树冠遮挡或路侧小沙土露角时限速，防止盲冲一步跨飞整棵树。
+            has_canopy_or_hint = (not extra_targets) and (
+                view.hidden_ahead
+                or any(reason == "small" for reason, *_ in view.rejected_task_blobs)
+            )
+            step_max_s = CANOPY_MAX_STEP_S if has_canopy_or_hint else tc.CRUISE_STEP_S
             adv = nav.advance(
                 runtime,
                 adapter,
                 state,
                 align_camera=align_camera,
                 walk_step_s=walk_step_s,
+                max_step_s=step_max_s,
                 extra_targets=extra_targets,
                 loop_at_end=False,
             )

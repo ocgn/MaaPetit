@@ -1028,7 +1028,8 @@ LATERAL_TRIM_MIN_S: float = 0.08
 GROUND_FORESHORTEN: float = 0.75
 CHOP_MEMORY_MATCH_PX: float = 55.0
 CHOP_MEMORY_ANCHOR_PX: float = 80.0
-CHOP_MEMORY_FORGET_DY: float = 195.0
+# 保留已砍记忆至身后 320px（约 4 格），确保为下一棵被树冠遮挡后露出的树倒车回退（<=155px）时绝不会重砍前一棵。
+CHOP_MEMORY_FORGET_DY: float = 320.0
 MEMORY_RAIL_SHIFT_MIN_PX: float = 12.0
 MEMORY_RAIL_SHIFT_MAX_PX: float = 150.0
 OFF_ROAD_MAX_RECOVERIES: int = 3
@@ -1430,6 +1431,7 @@ def _execute_side_spur_chop_transaction(
     #    with a turn in place) only if the spur is clearly behind the feet. Measure after the glide stops.
     walk_v = max(WALK_SPEED_MIN_PX_S, float(walk_speed_px_s))
     align_trail: list[str] = []
+    facing_back = False
     for _ in range(3):
         if runtime.stopped:
             return ("stopped", 0, tile.dx, tile.dy)
@@ -1442,20 +1444,44 @@ def _execute_side_spur_chop_transaction(
             expect_dy = tile.dy + STAND_W_TAP_MIN_PX + walk_v * max(0.0, dur - WALK_DEAD_S)
             align_trail.append(f"W{dur:.2f}")
             facing_side = None
+            facing_back = False
         else:
-            dur = max(0.14, min(0.45, BACKWARD_TURN_S + (tile.dy - 6.0) / walk_v))
+            turn_s = WALK_DEAD_S if facing_back else BACKWARD_TURN_S
+            dur = max(0.14, min(0.58, turn_s + (tile.dy - 6.0) / walk_v))
             _hold_binding_timed(adapter, "backward", dur)
-            expect_dy = tile.dy - walk_v * max(0.0, dur - BACKWARD_TURN_S)
+            expect_dy = tile.dy - walk_v * max(0.0, dur - turn_s)
             align_trail.append(f"S{dur:.2f}")
             facing_side = None
+            facing_back = True
         runtime.sleep(0.05)
         settled = _capture_settled_view(runtime, preset, calibration, observe=observe)
         if settled is None:
+            tile = ForwardChopTile(
+                (tile.center_xy[0], float(oy) + expect_dy),
+                tile.dx,
+                expect_dy,
+                tile.side,
+                tile.area_px,
+                tile.x0,
+                tile.x1,
+            )
             break
         curr, view = settled
         cands = [t for t in view.side_tiles() if t.side == side and abs(t.dy - expect_dy) <= 60.0]
         if not cands:
-            break
+            # 倒车退回树冠正下方时沙土砖可能再次被遮挡，按预估位移更新 dy 以供继续对行与记忆平移。
+            tile = ForwardChopTile(
+                (tile.center_xy[0], float(oy) + expect_dy),
+                tile.dx,
+                expect_dy,
+                tile.side,
+                tile.area_px,
+                tile.x0,
+                tile.x1,
+            )
+            if -ROW_ALIGN_AHEAD_TOL_PX <= expect_dy <= ROW_ALIGN_BEHIND_TOL_PX:
+                break
+            continue
         tile = min(cands, key=lambda t: abs(t.dy - expect_dy))
     if len(align_trail) > 1:
         runtime.log(f"砍树前对行 dy: {' → '.join(align_trail)}", detail=True)
