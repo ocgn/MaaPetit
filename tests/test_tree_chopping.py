@@ -1483,7 +1483,9 @@ class TreeChoppingLoopTests(unittest.TestCase):
         )
         swing_records = _install_swing_recorder(world)
         with _patched_camera(world):
-            res = run_tree_chopping_loop(world, world, self.vision, chop_hits=3, walk_step_s=0.22, max_grid_steps=120)
+            res = run_tree_chopping_loop(
+                world, world, self.vision, chop_hits=3, pickup_hold_s=1.0, walk_step_s=0.22, max_grid_steps=120
+            )
 
         self.assertTrue(world._slide_done and world._slide_armed is None, "slide never happened")
         self.assertEqual(res.stop_reason, "route_end", world.logs[-6:])
@@ -1583,7 +1585,9 @@ class TreeChoppingLoopTests(unittest.TestCase):
         )
         swing_records = _install_swing_recorder(world)
         with _patched_camera(world):
-            res = run_tree_chopping_loop(world, world, self.vision, chop_hits=3, walk_step_s=0.22, max_grid_steps=120)
+            res = run_tree_chopping_loop(
+                world, world, self.vision, chop_hits=3, pickup_hold_s=1.0, walk_step_s=0.22, max_grid_steps=120
+            )
 
         self.assertEqual(res.stop_reason, "route_end", world.logs[-6:])
         self.assertEqual(res.trees_chopped, 6, [x for x in world.logs if "砍树点" in x])
@@ -1662,7 +1666,9 @@ class TreeChoppingLoopTests(unittest.TestCase):
         )
         swing_records = _install_swing_recorder(world)
         with _patched_camera(world):
-            res = run_tree_chopping_loop(world, world, self.vision, chop_hits=3, walk_step_s=0.22, max_grid_steps=120)
+            res = run_tree_chopping_loop(
+                world, world, self.vision, chop_hits=3, pickup_hold_s=1.0, walk_step_s=0.22, max_grid_steps=120
+            )
 
         self.assertEqual(res.stop_reason, "route_end", world.logs[-8:])
         self.assertEqual(res.trees_chopped, 2, world.logs)
@@ -1685,7 +1691,9 @@ class TreeChoppingLoopTests(unittest.TestCase):
             enable_camera_yaw=True,
         )
         with _patched_camera(world):
-            res = run_tree_chopping_loop(world, world, self.vision, chop_hits=3, walk_step_s=0.22, max_grid_steps=120)
+            res = run_tree_chopping_loop(
+                world, world, self.vision, chop_hits=3, pickup_hold_s=1.0, walk_step_s=0.22, max_grid_steps=120
+            )
 
         self.assertEqual(res.stop_reason, "route_end", world.logs[-8:])
         self.assertAlmostEqual(world.camera_yaw_deg, 90.0, delta=6.0, msg=world.logs[-8:])
@@ -1715,7 +1723,9 @@ class TreeChoppingLoopTests(unittest.TestCase):
 
         world._move = _tracking_move  # type: ignore[method-assign]
         with _patched_camera(world):
-            res = run_tree_chopping_loop(world, world, self.vision, chop_hits=3, walk_step_s=0.22, max_grid_steps=120)
+            res = run_tree_chopping_loop(
+                world, world, self.vision, chop_hits=3, pickup_hold_s=1.0, walk_step_s=0.22, max_grid_steps=120
+            )
 
         self.assertEqual(res.stop_reason, "route_end", world.logs[-8:])
         self.assertAlmostEqual(world.camera_yaw_deg, 90.0, delta=6.0, msg=world.logs[-8:])
@@ -1738,7 +1748,9 @@ class TreeChoppingLoopTests(unittest.TestCase):
             start_view_canopy_cells={(x, -6) for x in range(1, 8)} | {(0, -7), (0, -8), (1, -7)},
         )
         with _patched_camera(world):
-            res = run_tree_chopping_loop(world, world, self.vision, chop_hits=3, walk_step_s=0.22, max_grid_steps=120)
+            res = run_tree_chopping_loop(
+                world, world, self.vision, chop_hits=3, pickup_hold_s=1.0, walk_step_s=0.22, max_grid_steps=120
+            )
 
         self.assertEqual(res.stop_reason, "route_end", world.logs[-8:])
         self.assertAlmostEqual(world.camera_yaw_deg, 90.0, delta=6.0, msg=world.logs[-10:])
@@ -1774,7 +1786,9 @@ class TreeChoppingLoopTests(unittest.TestCase):
         world._move = _tracking_move  # type: ignore[method-assign]
         swing_records = _install_swing_recorder(world)
         with _patched_camera(world):
-            res = run_tree_chopping_loop(world, world, self.vision, chop_hits=3, walk_step_s=0.22, max_grid_steps=120)
+            res = run_tree_chopping_loop(
+                world, world, self.vision, chop_hits=3, pickup_hold_s=1.0, walk_step_s=0.22, max_grid_steps=120
+            )
 
         self.assertEqual(res.stop_reason, "route_end", world.logs[-8:])
         self.assertEqual(res.trees_chopped, 2, world.logs)
@@ -1790,14 +1804,14 @@ class TreeChoppingLoopTests(unittest.TestCase):
             start_xy=(0.0, 0.0),
             axe_equipped=True,
         )
-        orig_wait = world.wait
+        orig_sleep = world.sleep
 
-        def _wait_then_toast(seconds: float, restore: bool = False) -> None:
-            orig_wait(seconds, restore=restore)
-            if world.interact_holds:
+        def _sleep_then_toast(seconds: float) -> None:
+            orig_sleep(seconds)
+            if world.swings >= 3:
                 world.toasts_queue = ["联机生机值已耗尽"]
 
-        world.wait = _wait_then_toast  # type: ignore[method-assign]
+        world.sleep = _sleep_then_toast  # type: ignore[method-assign]
         res = run_tree_chopping_loop(
             world,
             world,
@@ -1809,6 +1823,7 @@ class TreeChoppingLoopTests(unittest.TestCase):
         self.assertTrue(res.succeeded)
         self.assertEqual(res.stop_reason, "vitality_exhausted")
         self.assertEqual(res.trees_chopped, 1)
+        self.assertEqual(world.interact_holds, [])
         # "背包已满" style texts never show in game (upstream #265) and no longer stop the task.
         world.toasts_queue = ["背包已满，无法拾取"]
         frame = world.capture()

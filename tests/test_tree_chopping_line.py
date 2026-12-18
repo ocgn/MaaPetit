@@ -599,7 +599,7 @@ class LineRouteLoopTests(unittest.TestCase):
     def setUp(self) -> None:
         self.vision = TreeChoppingVision()
 
-    def _run(self, world: _VirtualTileWorld) -> TreeChoppingResult:
+    def _run(self, world: _VirtualTileWorld, *, pickup_hold_s: float = 0.0) -> TreeChoppingResult:
         with _patched_camera(world):
             return run_tree_chopping_loop(
                 world,
@@ -608,6 +608,7 @@ class LineRouteLoopTests(unittest.TestCase):
                 route_style="line",
                 line_detector="cv",
                 chop_hits=3,
+                pickup_hold_s=pickup_hold_s,
                 walk_step_s=0.22,
                 max_grid_steps=200,
             )
@@ -708,7 +709,7 @@ class LineRouteLoopTests(unittest.TestCase):
             with self.subTest(**{k: str(v) for k, v in kwargs.items()}):
                 world = _line_world(_straight_route(), _SPURS, **kwargs)
                 records = _install_swing_recorder(world)
-                res = self._run(world)
+                res = self._run(world, pickup_hold_s=1.0)
                 self._assert_done(res, world, 5, (0, -9))
                 _assert_each_spur_chopped_once_facing_it(self, records, _SPURS)
                 self.assertLessEqual(max(abs(y) for y in world.forward_yaws), 6.0)
@@ -1455,3 +1456,153 @@ class PartialTileTrustTests(unittest.TestCase):
         self.assertTrue(res.succeeded)
         self.assertEqual(res.trees_chopped, 3)
         self.assertEqual(chopped_tree_ys, [-2.0, -5.0, -8.0])
+
+    def test_default_line_chopping_skips_pickup_and_logs_no_pickup(self) -> None:
+        # 默认白线砍树及 common.json 预设均不再执行砍树后长按拾取，避免拾取自动位移拉偏角色。
+        import json
+        from pathlib import Path
+
+        repo_root = Path(__file__).resolve().parents[1]
+        common = json.loads((repo_root / "resource" / "pipeline" / "common.json").read_text(encoding="utf-8-sig"))
+        self.assertEqual(common["MaaPetit_TreeChopping"]["custom_action_param"]["pickup_hold_s"], 0.0)
+
+        world = _line_world(_straight_route(), _SPURS, lighting="day", camera_yaw_deg=0.0)
+        records = _install_swing_recorder(world)
+        with _patched_camera(world):
+            res = run_tree_chopping_loop(
+                world,
+                world,
+                TreeChoppingVision(),
+                route_style="line",
+                line_detector="cv",
+                chop_hits=3,
+                walk_step_s=0.22,
+                max_grid_steps=200,
+            )
+        self.assertTrue(res.succeeded, world.logs[-6:])
+        self.assertEqual(res.trees_chopped, 5)
+        _assert_each_spur_chopped_once_facing_it(self, records, _SPURS)
+        self.assertEqual(world.interact_holds, [], "默认砍树后不应再按拾取键")
+        self.assertTrue(any("不拾取物品" in m for m in world.logs), world.logs[:6])
+        self.assertFalse(any("长按拾取" in m for m in world.logs), world.logs)
+
+    def test_distant_parallel_lane_tile_beyond_side_dx_is_rejected_and_never_entered(self) -> None:
+        # 复现 12-17 19:48 实机日志：隔壁列距白线 160~190px 的沙土块不得识别为当前路线侧砖，更不能触发远距进站。
+        from maapetit.agent.action.tree_chopping_line_route import (
+            _SeenTile,
+            _hidden_ready_tile,
+            _track_seen_tiles,
+        )
+        from maapetit.agent.chop_tile_ai import ChopTileSegResult
+        from maapetit.agent.inland_ai import InlandSegResult
+        from maapetit.agent.tree_chopping_line import (
+            observe_line_route,
+            set_line_segmenter,
+            set_tile_segmenter,
+        )
+        from maapetit.agent.tree_chopping_vision import ForwardChopTile
+
+        frame = np.full((720, 1280, 3), 24, dtype=np.uint8)
+        line_mask = np.zeros((720, 1280), dtype=np.uint8)
+        line_mask[100:680, OX - 8 : OX + 8] = 255
+        empty_mask = np.zeros((720, 1280), dtype=np.uint8)
+        # 构造右侧紧邻白线的真砍树砖（off≈+80px）和左侧隔壁列的伪砖（off≈-175px，在旧上限 190px 内、新上限 145px 外）
+        tile_mask = np.zeros((720, 1280), dtype=np.uint8)
+        tile_mask[410:470, OX + 50 : OX + 110] = 255
+        tile_mask[410:470, OX - 205 : OX - 145] = 255
+
+        class _FakeLineSeg:
+            backend = "fake"
+
+            def segment(self, _frame: np.ndarray) -> InlandSegResult:
+                return InlandSegResult(
+                    white_line_mask=line_mask,
+                    water_mask=empty_mask,
+                    white_line_px=int(np.count_nonzero(line_mask)),
+                    water_px=0,
+                    soil_mask=empty_mask,
+                    soil_px=0,
+                )
+
+        class _FakeTileSeg:
+            backend = "fake"
+
+            def segment(self, _frame: np.ndarray) -> ChopTileSegResult:
+                return ChopTileSegResult(tile_mask=tile_mask, tile_px=int(np.count_nonzero(tile_mask)))
+
+        set_line_segmenter(_FakeLineSeg())
+        set_tile_segmenter(_FakeTileSeg())
+        try:
+            view = observe_line_route(frame)
+        finally:
+            set_line_segmenter(None)
+            set_tile_segmenter(None)
+
+        sides = [t.side for t in view.tiles]
+        self.assertIn("east", sides)
+        self.assertNotIn("west", sides, f"隔壁列 175px 伪砖应被过滤: {view.tiles}")
+
+        # 即使外部注入超远侧砖，_track_seen_tiles 与 _hidden_ready_tile 也应拦截。
+        seen: list[_SeenTile] = []
+        far_west = ForwardChopTile((OX - 207.0, OY - 10.0), -207.0, -10.0, "west", 2400, OX - 240, OX - 170)
+        _track_seen_tiles(seen, [far_west], 0.0, [])
+        self.assertEqual(seen, [])
+        seen_manual = [_SeenTile("west", -207.0, 5.0, hits=3, misses=1, max_area=2400)]
+        self.assertIsNone(_hidden_ready_tile(seen_manual))
+
+    def test_same_side_post_chop_drift_and_fragments_never_double_chop_while_adjacent_row_kept(self) -> None:
+        # 复现 12-17 19:52 实机日志：同侧砍树后砖质心偏移或拆出多块残片时全部吸收，但相隔 1 格（75px）的真实相邻树必须保留。
+        from maapetit.agent.action import tree_chopping as tc
+        from maapetit.agent.tree_chopping_vision import ForwardChopTile
+
+        memories = [tc._ChopMemory(pred_dx=68.0, pred_dy=14.0)]
+        tiles = [
+            # 同棵树砍后质心微偏移
+            ForwardChopTile((OX + 87.0, OY + 46.0), 87.0, 46.0, "east", 2200, OX + 55, OX + 120),
+            # 同一排靠外的同侧碎块
+            ForwardChopTile((OX + 139.0, OY + 50.0), 139.0, 50.0, "east", 1600, OX + 115, OX + 165),
+            # 前方紧邻 1 格（Δdy = -75px）的另一棵真实待砍树
+            ForwardChopTile((OX + 72.0, OY - 61.0), 72.0, -61.0, "east", 2400, OX + 40, OX + 105),
+            # 同排对侧（west）的另一棵真实待砍树
+            ForwardChopTile((OX - 76.0, OY + 14.0), -76.0, 14.0, "west", 2400, OX - 110, OX - 45),
+        ]
+        fresh = tc._track_chop_memories(memories, tiles, progress_px=0.0)
+        coords = [(t.side, round(t.dx), round(t.dy)) for t in fresh]
+        self.assertEqual(coords, [("east", 72, -61), ("west", -76, 14)])
+
+    def test_single_frame_false_branch_under_canopy_never_triggers_90_deg_turn_on_straight_line(self) -> None:
+        # 复现 12-17 19:48:54 #007~#011：树冠遮挡直道偶发单帧假分叉，后续多帧直道畅通且未复现，不得误触发 90° 转弯。
+        from types import SimpleNamespace
+        from maapetit.agent.navigation.line_route import LineRouteNavigator
+        from maapetit.agent.tree_chopping_line import LineBranch, LineLight, LineRouteView
+
+        views = [
+            # #007 单帧假分叉
+            LineRouteView(628.0, -0.9, 261.0, 100.0, (LineBranch("east", -140.0, 60),), False, True, 3200, under_feet=True, leg_rows=184),
+            # #008~#010 直道继续前进，假分叉消失
+            LineRouteView(631.0, -0.9, 238.0, 153.0, (), False, True, 3100, under_feet=True, leg_rows=230),
+            LineRouteView(634.0, -1.1, 185.0, 267.0, (), False, True, 3000, under_feet=False, leg_rows=236),
+            LineRouteView(630.0, -0.8, 285.0, 59.0, (), False, True, 3000, under_feet=True, leg_rows=161),
+            # #011 脚下被树冠遮断产生 ahead_gap_px=45 > 30，但前方仍有 322px 笔直白线
+            LineRouteView(632.0, -1.1, 322.0, 0.0, (), False, True, 2800, under_feet=False, leg_rows=114, ahead_gap_px=45.0),
+        ]
+        idx = [0]
+
+        def _obs(_frame):
+            v = views[idx[0]]
+            idx[0] += 1
+            return v
+
+        nav = LineRouteNavigator(observe=_obs)
+        rt = SimpleNamespace(log=lambda *_a, **_kw: None, stopped=False, capture=lambda: np.zeros((10, 10, 3), dtype=np.uint8))
+        ad = SimpleNamespace()
+        dummy_frame = np.zeros((10, 10, 3), dtype=np.uint8)
+        progresses = [0.0, 0.0, 110.0, 82.0, 46.0]
+        states = []
+        for prog in progresses:
+            nav.pending_progress_px = prog
+            st = nav.observe_frame(rt, ad, dummy_frame, probe=None, chain_before=0, light=LineLight(), align_camera=False)  # type: ignore[arg-type]
+            states.append(st)
+
+        self.assertIsNone(nav.corner, "直道畅通且单帧假分叉未复现时应自动清除假拐角")
+        self.assertFalse(any(st.corner_here for st in states), "直道树冠遮挡段不应误触发 90° 转弯")

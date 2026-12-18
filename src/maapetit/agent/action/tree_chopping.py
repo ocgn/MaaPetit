@@ -106,7 +106,8 @@ CHOP_HOLD_POLL_S: float = 0.35  # Stamina / empty-tile checks while the button i
 # A task tile with no tree: the first swing carries the character on. Checked from this far into the press
 # until the 2nd swing is through (before the 3rd), so an empty tile costs one swing, two at most.
 HOLD_EMPTY_PROBE_FROM_S: float = 0.7
-DEFAULT_PICKUP_HOLD_S: float = 1.0
+# 默认砍树后不执行长按拾取物品，避免自动拾取拉偏角色位置；显式传入 >0 时仍兼容拾取流程。
+DEFAULT_PICKUP_HOLD_S: float = 0.0
 DEFAULT_WALK_STEP_S: float = 0.22
 DEFAULT_MAX_GRID_STEPS: int = 600
 DEFAULT_MAX_TREES: int = 0  # 0 = unlimited until end of tile route
@@ -812,6 +813,17 @@ def _execute_chop_and_pickup(
     )
 
 
+def _pickup_plan_zh(pickup_hold_s: float) -> str:
+    """启动日志中的拾取策略文案。"""
+    hold = max(0.0, float(pickup_hold_s))
+    return f"长按拾取 {hold:.1f}s" if hold > 0.0 else "不拾取物品"
+
+
+def _pickup_done_suffix(pickup_hold_s: float) -> str:
+    """单处砍树完成日志中的拾取后缀。"""
+    return " + 长按拾取" if float(pickup_hold_s) > 0.0 else ""
+
+
 def _pickup_after_chop(
     runtime: Runtime,
     adapter: ForegroundInput,
@@ -823,11 +835,23 @@ def _pickup_after_chop(
     wait_s: float = 0.22,
     on_pickup_frame: Callable[[Frame], None] | None = None,
 ) -> tuple[str, int, str]:
-    """Hold `F` for the fallen tree's logs (twice while a pickup prompt still shows)."""
+    """挥斧完成后收尾检查；`pickup_hold_s <= 0` 时跳过拾取物品，仅保留生机值耗尽检测与收尾帧回调。"""
+    hold_s = max(0.0, float(pickup_hold_s))
+    if hold_s <= 0.0:
+        runtime.sleep(min(max(0.0, float(wait_s)), 0.12))
+        if runtime.stopped:
+            return ("stopped", eaten_total, tree_dir)
+        post_frame = runtime.capture()
+        if _has_vitality_exhausted_toast(runtime, post_frame):
+            return ("vitality_exhausted", eaten_total, tree_dir)
+        if on_pickup_frame is not None and post_frame is not None:
+            on_pickup_frame(post_frame)
+        return ("ok", eaten_total, tree_dir)
+
     runtime.sleep(wait_s)
     if runtime.stopped:
         return ("stopped", eaten_total, tree_dir)
-    _hold_binding_timed(adapter, "interact", max(0.20, float(pickup_hold_s)))
+    _hold_binding_timed(adapter, "interact", max(0.20, hold_s))
     runtime.sleep(0.14)
 
     post_frame = runtime.capture()
@@ -1028,6 +1052,9 @@ LATERAL_TRIM_MIN_S: float = 0.08
 GROUND_FORESHORTEN: float = 0.75
 CHOP_MEMORY_MATCH_PX: float = 55.0
 CHOP_MEMORY_ANCHOR_PX: float = 80.0
+# 同侧砍树后树干消失会导致同块沙土质心偏移或拆出多块残片：用小于一格纵距（75px）的同排窗口统一吸收，防止原地重复挥斧。
+CHOP_MEMORY_SAME_ROW_DY_PX: float = 52.0
+CHOP_MEMORY_SAME_ROW_DX_PX: float = 95.0
 # 保留已砍记忆至身后 320px（约 4 格），确保为下一棵被树冠遮挡后露出的树倒车回退（<=155px）时绝不会重砍前一棵。
 CHOP_MEMORY_FORGET_DY: float = 320.0
 MEMORY_RAIL_SHIFT_MIN_PX: float = 12.0
@@ -1047,6 +1074,28 @@ class _ChopMemory:
     pred_dy: float
 
 
+def _is_same_chop_spot(
+    mem_dx: float,
+    mem_dy: float,
+    tile_dx: float,
+    tile_dy: float,
+    tile_side: str | None = None,
+) -> bool:
+    """判断候选砖是否属于同一处已砍位置（涵盖砍后质心横漂与同排残片，但不跨越 75px 相邻格）。"""
+    if math.hypot(tile_dx - mem_dx, tile_dy - mem_dy) <= CHOP_MEMORY_MATCH_PX:
+        return True
+    same_side = (
+        (tile_side in ("west", "east") or tile_side is None)
+        and mem_dx != 0.0
+        and tile_dx * mem_dx > 0.0
+    )
+    return (
+        same_side
+        and abs(tile_dy - mem_dy) <= CHOP_MEMORY_SAME_ROW_DY_PX
+        and abs(tile_dx - mem_dx) <= CHOP_MEMORY_SAME_ROW_DX_PX
+    )
+
+
 def _track_chop_memories(
     memories: list[_ChopMemory],
     tiles: list[ForwardChopTile],
@@ -1055,7 +1104,7 @@ def _track_chop_memories(
     """Re-anchor every chopped-tile memory onto its live tile and return only never-chopped tiles.
 
     Each memory predicts its tile's new position from estimated forward progress and absorbs the nearest
-    tile within `CHOP_MEMORY_MATCH_PX`; distinct chop tiles are always >= ~100 px apart.
+    tile within `CHOP_MEMORY_MATCH_PX`, then suppresses any residual same-side fragments on the same row.
     """
     absorbed: set[int] = set()
     kept: list[_ChopMemory] = []
@@ -1079,6 +1128,12 @@ def _track_chop_memories(
         if -220.0 <= mem.pred_dy <= CHOP_MEMORY_FORGET_DY:
             kept.append(mem)
     memories[:] = kept
+    # 二次吸收同侧同排残片与砍后露全漂移质心，避免一块已砍砖被拆成多块后触发原地重砍。
+    for idx, tile in enumerate(tiles):
+        if idx in absorbed:
+            continue
+        if any(_is_same_chop_spot(mem.pred_dx, mem.pred_dy, tile.dx, tile.dy, tile.side) for mem in kept):
+            absorbed.add(idx)
     return [tile for idx, tile in enumerate(tiles) if idx not in absorbed]
 
 
@@ -1339,13 +1394,14 @@ def _locate_chopped_tile(
     expect_dx: float,
     expect_dy: float,
     observe: RouteObserver | None = None,
+    *,
+    expected_side: str | None = None,
 ) -> ForwardChopTile | None:
     """Find the just-chopped tile live on screen, after the character is back on the road.
 
-    Swinging and the `F` pickup can auto-walk the character toward the tree / dropped log, so the offset
-    measured before chopping may be stale by most of a tile. The nearest chop tile within
-    `CHOP_MEMORY_ANCHOR_PX` of the expected offset is the one just chopped (distinct tiles are >= ~100 px
-    apart). Returns `None` when it is not visible (canopy / sprite).
+    Swinging can shift the character slightly, so the offset measured before chopping may be stale.
+    The nearest chop tile within `CHOP_MEMORY_ANCHOR_PX` of the expected offset (on `expected_side`
+    when specified) is the one just chopped. Returns `None` when it is not visible (canopy / sprite).
     """
     frame = runtime.capture()
     if frame is None:
@@ -1354,6 +1410,8 @@ def _locate_chopped_tile(
     best: ForwardChopTile | None = None
     best_err = CHOP_MEMORY_ANCHOR_PX
     for tile in view.tiles:
+        if expected_side in ("west", "east") and tile.side != expected_side:
+            continue
         err = math.hypot(tile.dx - expect_dx, tile.dy - expect_dy)
         if err <= best_err:
             best, best_err = tile, err
@@ -1706,7 +1764,7 @@ def _run_tree_chopping_route(
 
         runtime.log(
             f"自动砍树已启动（地砖方案：{preset.label_zh}，{chop_plan_zh(chop_hits, chop_interval_s, chop_hold_s)}，"
-            f"长按拾取 {float(pickup_hold_s):.1f}s）。"
+            f"{_pickup_plan_zh(pickup_hold_s)}）。"
         )
         lighting = None if calibration is None else calibration.lighting
         if lighting is not None:
@@ -1985,7 +2043,10 @@ def _run_tree_chopping_route(
                     if live_inline is not None
                     else _ChopMemory(pred_dx=0.0, pred_dy=0.0)
                 )
-                runtime.log(f"已完成第 {trees_chopped} 处砍树点（朝向 {tree_dir} {chop_done_zh(chop_hits, chop_hold_s)} + 长按拾取）。")
+                runtime.log(
+                    f"已完成第 {trees_chopped} 处砍树点（朝向 {tree_dir} {chop_done_zh(chop_hits, chop_hold_s)}"
+                    f"{_pickup_done_suffix(pickup_hold_s)}）。"
+                )
                 finished = _finish_tree(outcome)
                 if finished is not None:
                     return finished
@@ -2032,14 +2093,22 @@ def _run_tree_chopping_route(
                 final_rail, moved_side = _recenter_on_rail(
                     runtime, adapter, preset, calibration, first_turn_s=REVERSE_TURN_S, log_tag="砍树后"
                 )
-                # The pickup auto-walk usually turns the character back toward the road (live 01:07 run): without
-                # a walk-back tap the facing is unknown, and a turn allowance on the next step overshot ~50 px.
-                lateral_facing = moved_side
+                # 未执行拾取且回正未触发横移时，角色仍面朝刚才砍树的一侧，保留朝向以供同排对侧进站计入转身时间。
+                lateral_facing = (
+                    moved_side
+                    if moved_side is not None
+                    else (ready_tile.side if float(pickup_hold_s) <= 0.0 else None)
+                )
                 rail_shift = (
                     final_rail - view.rail_x if final_rail is not None and view.rail_x is not None else 0.0
                 )
                 live_tile = _locate_chopped_tile(
-                    runtime, preset, calibration, chopped_dx + rail_shift, chopped_dy
+                    runtime,
+                    preset,
+                    calibration,
+                    chopped_dx + rail_shift,
+                    chopped_dy,
+                    expected_side=ready_tile.side,
                 )
                 if live_tile is not None:
                     # Net ground shift since this iteration's frame (row alignment + drift + recenter).
@@ -2056,7 +2125,8 @@ def _run_tree_chopping_route(
                     runtime.log(f"{side_zh[:2]}这块任务点旁没有树（挥第一斧时角色被带离了主路），已跳过并记住此处。")
                     continue
                 runtime.log(
-                    f"已完成第 {trees_chopped} 处砍树点（{side_zh} 进站{chop_done_zh(chop_hits, chop_hold_s)} + 长按拾取）。"
+                    f"已完成第 {trees_chopped} 处砍树点（{side_zh} 进站{chop_done_zh(chop_hits, chop_hold_s)}"
+                    f"{_pickup_done_suffix(pickup_hold_s)}）。"
                 )
                 finished = _finish_tree(outcome)
                 if finished is not None:
@@ -2400,7 +2470,7 @@ class TreeChoppingAction(CustomAction):
                 "sunset_h": sunset,
                 "line_detector": line_detector,
             }
-        pickup_hold_s = max(0.20, float(params.get("pickup_hold_s", DEFAULT_PICKUP_HOLD_S)))
+        pickup_hold_s = max(0.0, float(params.get("pickup_hold_s", DEFAULT_PICKUP_HOLD_S)))
         walk_step_s = max(0.08, float(params.get("walk_step_s", DEFAULT_WALK_STEP_S)))
         auto_eat = bool(params.get("auto_eat", True))
         align_camera = bool(params.get("align_camera", True))

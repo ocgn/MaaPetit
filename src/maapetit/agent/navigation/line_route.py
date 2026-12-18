@@ -614,6 +614,9 @@ class LineRouteNavigator:
         self.corner_aligns: int = 0
         self.end_dy: float | None = None
         self.corner: LineBranch | None = None
+        # 记录当前跟踪拐角的累计观测帧数与直道畅通未复现计数，防止树冠遮挡段单帧假分叉误触 90° 转弯。
+        self.corner_hits: int = 0
+        self.corner_clear_streak: int = 0
         self.came_from: str | None = None
         self.since_turn_px: float = 0.0
         self.hidden_walks: int = 0
@@ -636,6 +639,8 @@ class LineRouteNavigator:
         self.blind_probes = 0
         self.back_steps = 0
         self.corner = None
+        self.corner_hits = 0
+        self.corner_clear_streak = 0
         self.hidden_walks = 0
         self.hidden_on_leg = False
         self.corner_aligns = 0
@@ -780,7 +785,36 @@ class LineRouteNavigator:
             self.came_from = None
         self.pending_progress_px = 0.0
 
-        self.corner = track_corner(self.corner, view, self.came_from)
+        prev_corner = self.corner
+        next_corner = track_corner(prev_corner, view, self.came_from)
+        if next_corner is None:
+            self.corner = None
+            self.corner_hits = 0
+            self.corner_clear_streak = 0
+        else:
+            matched_live = any(
+                b.side == next_corner.side and abs(b.dy - next_corner.dy) <= 1.0
+                for b in view.branches
+            )
+            if prev_corner is None or prev_corner.side != next_corner.side:
+                self.corner_hits = 1
+                self.corner_clear_streak = 0
+            elif matched_live:
+                self.corner_hits += 1
+                self.corner_clear_streak = 0
+            elif (
+                self.corner_hits <= 1
+                and view.ahead_px >= LEG_GOES_ON_PX
+                and view.ahead_px > -next_corner.dy + 1.5 * GRID_STEP_Y
+            ):
+                self.corner_clear_streak += 1
+            if self.corner_hits <= 1 and self.corner_clear_streak >= 2:
+                # 仅在单帧闪现且后续多帧直道畅通未再出现的分叉视为遮挡假拐角，直接清除。
+                self.corner = None
+                self.corner_hits = 0
+                self.corner_clear_streak = 0
+            else:
+                self.corner = next_corner
         if view.end_ahead and view.ahead_px >= LEG_GOES_ON_PX:
             self.end_dy = -float(view.ahead_px)
             self.end_seen_on_leg = True
@@ -793,13 +827,16 @@ class LineRouteNavigator:
             self.back_steps = 0
             self.end_confirmed = False
 
-        br_here = branch_at_feet(view, self.came_from)
+        live_br = branch_at_feet(view, self.came_from)
+        br_here = live_br
         if br_here is None and self.corner is not None and -CORNER_AT_FEET_DY_PX <= self.corner.dy <= CORNER_PASSED_DY_PX:
             br_here = self.corner
-        # A line ahead that only starts past open ground (not under the sprite) is another stretch beyond the
-        # turn (a lane right next to this one), not this leg going on.
+        # 前方隔开阔空地出现另一条平行路时仍需转弯；但若仅靠单帧远距假分叉维持且当前脚下无实见分叉，
+        # 在前方白线仍继续延伸时不得仅因头顶树冠遮挡产生的 ahead_gap_px 缺口盲转 90°。
+        single_sight_remembered = live_br is None and self.corner_hits < 2
+        gap_breaks_leg = (not single_sight_remembered) and view.ahead_gap_px > LEG_MAX_GAP_ROWS
         corner_here = br_here is not None and (
-            view.ahead_px < LEG_GOES_ON_PX or view.ahead_gap_px > LEG_MAX_GAP_ROWS
+            view.ahead_px < LEG_GOES_ON_PX or gap_breaks_leg
         )
 
         return LineFrameState(

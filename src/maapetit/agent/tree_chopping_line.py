@@ -187,7 +187,8 @@ TASK_STRIP_MAX_H_PX = 560
 TASK_STRIP_SLICE_STEP_PX = GRID_STEP_Y
 TASK_STRIP_SLICE_MIN_AREA_PX = 900
 # 侧砖偏移与中线判定的分界连续衔接（消除 40..45px 死区），上限放宽至 190px 兼容轻度拉近镜头。
-TASK_SIDE_DX = (40.0, 190.0)
+# 紧邻白线一格的原始沙土路实测偏距集中在 64~131px；上限收紧至 145px 以拦截隔壁列 155~192px 处的沙土砖，避免误进站脱轨。
+TASK_SIDE_DX = (40.0, 145.0)
 TASK_INLINE_DX = 40.0
 # 当沙土砖外侧被树冠挡住大半、只露出紧贴白线路的内侧边缘时，按外边界伸入路侧的深度归为侧砖。
 TASK_PARTIAL_OUTER_REACH_PX = 62.0

@@ -72,6 +72,8 @@ SEEN_SINGLE_READY_DY_PX: float = 6.0
 SIDE_RECOVER_BEHIND_DY_PX: float = 155.0
 # 密树冠遮挡且前方未识别到目标砖时收窄单步盲冲时长，防止一步跨飞整棵树。
 CANOPY_MAX_STEP_S: float = 0.26
+# 允许进站的最大侧砖水平距离（相对角色中心）：拦截隔壁列或远处沙土块，防止冲离白线脱轨。
+MAX_SIDE_SPUR_DX_PX: float = 155.0
 
 __all__ = ["run_line_route", "_landmark_progress", "_track_corner"]
 
@@ -115,11 +117,18 @@ def _track_seen_tiles(
             s.misses += 1
         if s.misses > SEEN_TILE_MAX_MISSES or not SEEN_TILE_MIN_DY_PX <= s.pred_dy <= tc.SIDE_READY_BEHIND_DY_PX:
             continue
-        if any(math.hypot(m.pred_dx - s.pred_dx, m.pred_dy - s.pred_dy) <= match_px for m in chopped):
+        if abs(s.pred_dx) > MAX_SIDE_SPUR_DX_PX:
+            continue
+        if any(tc._is_same_chop_spot(m.pred_dx, m.pred_dy, s.pred_dx, s.pred_dy, s.side) for m in chopped):
             continue
         kept.append(s)
     for idx, t in enumerate(fresh):
-        if idx not in used and t.side in ("west", "east") and SEEN_TILE_MIN_DY_PX <= t.dy <= tc.SIDE_READY_BEHIND_DY_PX:
+        if (
+            idx not in used
+            and t.side in ("west", "east")
+            and abs(t.dx) <= MAX_SIDE_SPUR_DX_PX
+            and SEEN_TILE_MIN_DY_PX <= t.dy <= tc.SIDE_READY_BEHIND_DY_PX
+        ):
             kept.append(_SeenTile(t.side, t.dx, t.dy, max_area=int(t.area_px)))
     seen[:] = kept
 
@@ -161,6 +170,7 @@ def _hidden_ready_tile(seen: list[_SeenTile]) -> ForwardChopTile | None:
         s
         for s in seen
         if s.misses > 0
+        and abs(s.pred_dx) <= MAX_SIDE_SPUR_DX_PX
         and _seen_tile_confident(s)
         and _seen_tile_ready_min_dy(s) <= s.pred_dy <= tc.SIDE_READY_BEHIND_DY_PX
     ]
@@ -186,6 +196,7 @@ def _recover_passed_side_tile(
         t
         for t in trusted
         if t.side in ("west", "east")
+        and abs(t.dx) <= MAX_SIDE_SPUR_DX_PX
         and tc.SIDE_READY_BEHIND_DY_PX < t.dy <= cap_dy
     ]
     if not passed:
@@ -368,7 +379,7 @@ def run_line_route(
         runtime.log(
             f"自动砍树已启动（白线路线：耕种土路 + 绿茵场白线，{detector_zh}，{lighting_zh}，"
             f"{_light_zh(start.light, sunrise_h, sunset_h, now_hour=game_hour_now())}；"
-            f"{tc.chop_plan_zh(chop_hits, chop_interval_s, chop_hold_s)}，长按拾取 {float(pickup_hold_s):.1f}s）。"
+            f"{tc.chop_plan_zh(chop_hits, chop_interval_s, chop_hold_s)}，{tc._pickup_plan_zh(pickup_hold_s)}）。"
         )
 
         memories: list[tc._ChopMemory] = []
@@ -510,10 +521,11 @@ def run_line_route(
 
             # 2. Never-chopped task tile beside the current row: 进站.
             # A piece of a tile seen once may be a sand-coloured scrap: it only slows the step onto its row.
-            ready_tile, _ = tc._select_ready_side_tile(_trusted_tiles(fresh_tiles, seen_tiles))
-            _, approach_dy = tc._select_ready_side_tile(fresh_tiles)
+            in_range_fresh = [t for t in fresh_tiles if abs(t.dx) <= MAX_SIDE_SPUR_DX_PX]
+            ready_tile, _ = tc._select_ready_side_tile(_trusted_tiles(in_range_fresh, seen_tiles))
+            _, approach_dy = tc._select_ready_side_tile(in_range_fresh)
             # 扩大提前对行窗口至 210px，避免高速巡航单步跨入遮挡区或直接越过任务砖。
-            for t in fresh_tiles:
+            for t in in_range_fresh:
                 if t.side in ("west", "east") and (-SEEN_TILE_APPROACH_DY_PX <= t.dy < -tc.SIDE_READY_DY_PX):
                     approach_dy = t.dy if approach_dy is None else max(approach_dy, t.dy)
             for s in seen_tiles:
@@ -584,10 +596,21 @@ def run_line_route(
                     log_tag="砍树后",
                     observe=_observe,
                 )
-                nav.lateral_facing = moved_side
+                # 未执行拾取且回正未触发横移时，角色仍面朝刚才砍树的一侧，保留朝向以供同排对侧进站计入转身时间。
+                nav.lateral_facing = (
+                    moved_side
+                    if moved_side is not None
+                    else (ready_tile.side if float(pickup_hold_s) <= 0.0 else None)
+                )
                 rail_shift = final_rail - view.rail_x if final_rail is not None and view.rail_x is not None else 0.0
                 live_tile = tc._locate_chopped_tile(
-                    runtime, None, None, chopped_dx + rail_shift, chopped_dy, observe=_observe
+                    runtime,
+                    None,
+                    None,
+                    chopped_dx + rail_shift,
+                    chopped_dy,
+                    observe=_observe,
+                    expected_side=ready_tile.side,
                 )
                 if live_tile is not None:
                     shift_dy = live_tile.dy - ready_tile.dy
@@ -603,7 +626,7 @@ def run_line_route(
                 seen_tiles[:] = [
                     s
                     for s in seen_tiles
-                    if math.hypot(s.pred_dx - last.pred_dx, s.pred_dy - last.pred_dy) > tc.CHOP_MEMORY_MATCH_PX
+                    if not tc._is_same_chop_spot(last.pred_dx, last.pred_dy, s.pred_dx, s.pred_dy, s.side)
                 ]
                 if nav.end_dy is not None:
                     nav.end_dy = float(nav.end_dy + shift_dy)
@@ -614,7 +637,8 @@ def run_line_route(
                     runtime.log(f"{side_zh[:2]}这块任务点旁没有树（挥第一斧时角色被带离了白线），已跳过并记住此处。")
                     continue
                 runtime.log(
-                    f"已完成第 {trees_chopped} 处砍树点（{side_zh} 进站{tc.chop_done_zh(chop_hits, chop_hold_s)} + 长按拾取）。"
+                    f"已完成第 {trees_chopped} 处砍树点（{side_zh} 进站{tc.chop_done_zh(chop_hits, chop_hold_s)}"
+                    f"{tc._pickup_done_suffix(pickup_hold_s)}）。"
                 )
                 finished = _finish_tree(outcome)
                 if finished is not None:
