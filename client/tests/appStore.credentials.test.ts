@@ -248,19 +248,22 @@ describe('appStore credential migration', () => {
 
 
 describe('silent update settings remain non-sensitive and backward compatible', () => {
-  it('defaults old configs, normalizes intervals, and persists only the allowlist', () => {
+  it('forces autoUpdate off for legacy configs, normalizes intervals, and persists only the allowlist', () => {
     useAppStore.getState().importConfig(asConfig({ channel: 'stable' }));
-    assert.equal(useAppStore.getState().mirrorChyanSettings.autoUpdate, true);
+    assert.equal(useAppStore.getState().mirrorChyanSettings.autoUpdate, false);
     assert.equal(useAppStore.getState().mirrorChyanSettings.autoCheckIntervalMinutes, 30);
-    useAppStore.getState().setMirrorChyanAutoUpdate(false);
+    // 即使尝试开启自动更新，也始终保持关闭
+    useAppStore.getState().setMirrorChyanAutoUpdate(true);
     useAppStore.getState().setMirrorChyanAutoCheckInterval(15);
+    assert.equal(useAppStore.getState().mirrorChyanSettings.autoUpdate, false);
     markReady();
     const config = flushConfig();
     assert.equal(config?.settings.mirrorChyan?.autoUpdate, false);
     assert.equal(config?.settings.mirrorChyan?.autoCheckIntervalMinutes, 15);
     useAppStore.getState().setMirrorChyanAutoCheckInterval(7);
     assert.equal(useAppStore.getState().mirrorChyanSettings.autoCheckIntervalMinutes, 30);
-    useAppStore.getState().importConfig(asConfig({ channel: 'beta', autoUpdate: false, autoCheckIntervalMinutes: 360 }));
+    // 旧配置里显式写入 autoUpdate: true 时加载后同样强制关闭
+    useAppStore.getState().importConfig(asConfig({ channel: 'beta', autoUpdate: true, autoCheckIntervalMinutes: 360 }));
     assert.equal(useAppStore.getState().mirrorChyanSettings.autoUpdate, false);
     assert.equal(useAppStore.getState().mirrorChyanSettings.autoCheckIntervalMinutes, 360);
   });

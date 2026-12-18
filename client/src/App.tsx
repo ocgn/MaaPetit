@@ -41,16 +41,9 @@ import {
   getLastSeenAppVersion,
   setLastSeenAppVersion,
   resolveUpdateCompletion,
-  getPendingUpdateInfo,
   clearPendingUpdateInfo,
   isDebugVersion,
 } from '@/services/updateService';
-import {
-  checkForSilentUpdate,
-  MANDATORY_AUTO_UPDATE_INTERVAL_MINUTES,
-  scheduleAutoUpdateChecks,
-  tryAutoInstallUpdate,
-} from '@/services/silentUpdater';
 import { initTelemetry, isTelemetryBlockedByBuild } from '@/services/telemetryService';
 import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
@@ -259,10 +252,7 @@ function App() {
     sidePanelExpanded: _sidePanelExpanded,
     setWindowSize: setWindowSizeStore,
     setWindowPosition: setWindowPositionStore,
-    setUpdateInfo,
     restoreBackendStates,
-    setDownloadStatus,
-    setDownloadSavePath,
     setJustUpdatedInfo,
     setShowInstallConfirmModal,
     showInstallConfirmModal,
@@ -299,10 +289,7 @@ function App() {
       sidePanelExpanded: state.sidePanelExpanded,
       setWindowSize: state.setWindowSize,
       setWindowPosition: state.setWindowPosition,
-      setUpdateInfo: state.setUpdateInfo,
       restoreBackendStates: state.restoreBackendStates,
-      setDownloadStatus: state.setDownloadStatus,
-      setDownloadSavePath: state.setDownloadSavePath,
       setJustUpdatedInfo: state.setJustUpdatedInfo,
       setShowInstallConfirmModal: state.setShowInstallConfirmModal,
       showInstallConfirmModal: state.showInstallConfirmModal,
@@ -412,7 +399,6 @@ function App() {
   // 加载期间弹出的 toast 会随之丢失，因此先记录，等主界面挂载后再提示。
   const pendingLockedBannerRef = useRef(0);
   const pendingRecoveryRef = useRef<ConfigRecoveryNotice | null>(null);
-  const [updateStartupReady, setUpdateStartupReady] = useState(false);
 
   useEffect(() => {
     if (loadingState !== 'success') return;
@@ -447,61 +433,6 @@ function App() {
       }
     }
   }, [loadingState]);
-  useEffect(() => {
-    if (
-      !updateStartupReady
-      || loadingState !== 'success'
-      || !isTauri()
-      || import.meta.env.DEV
-      || isDebugVersion(projectInterface?.version)
-    ) {
-      return;
-    }
-
-    return scheduleAutoUpdateChecks(
-      () => checkForSilentUpdate(),
-      MANDATORY_AUTO_UPDATE_INTERVAL_MINUTES,
-    );
-  }, [
-    updateStartupReady,
-    loadingState,
-    projectInterface?.version,
-  ]);
-
-  // 监听任务 / 常驻辅助空闲与更新下载完成，空闲后自动安装并重启
-  useEffect(() => {
-    if (!isTauri() || import.meta.env.DEV || isDebugVersion(projectInterface?.version)) {
-      return;
-    }
-    const unsubApp = useAppStore.subscribe((state, prev) => {
-      const wasRunning = prev.instances.some((i) => i.isRunning);
-      const nowRunning = state.instances.some((i) => i.isRunning);
-      const downloadJustCompleted =
-        prev.downloadStatus !== 'completed' && state.downloadStatus === 'completed';
-      if ((wasRunning && !nowRunning) || downloadJustCompleted) {
-        void tryAutoInstallUpdate();
-      }
-    });
-    const unsubExploration = useExplorationStore.subscribe((state, prev) => {
-      const wasBusy = prev.status === 'running' || prev.status === 'starting' || prev.status === 'stopping';
-      const nowBusy = state.status === 'running' || state.status === 'starting' || state.status === 'stopping';
-      if (wasBusy && !nowBusy) {
-        void tryAutoInstallUpdate();
-      }
-    });
-    // 兜底覆盖钓鱼/窗口保留等非 Store 繁忙态释放后的自动安装
-    const idlePoll = window.setInterval(() => {
-      const state = useAppStore.getState();
-      if (state.downloadStatus === 'completed' && state.installStatus === 'idle') {
-        void tryAutoInstallUpdate();
-      }
-    }, 3000);
-    return () => {
-      unsubApp();
-      unsubExploration();
-      window.clearInterval(idlePoll);
-    };
-  }, [projectInterface?.version]);
 
   // 设置窗口标题（根据 ProjectInterface V2 协议）
   useEffect(() => {
@@ -1025,49 +956,14 @@ function App() {
         }
       }
 
-      // 检查是否有待安装的更新（上次下载完成但未安装）
-      // 调试版本跳过待安装更新检测
-      let pendingUpdatePath: string | null = null;
-      let hasPendingUpdate = false;
+      // 已移除自动更新功能：启动时清理历史待安装标记与孤立缓存，绝不自动恢复下载或自动安装重启
       if (!isDebugVersion(result.interface.version)) {
-        const pendingUpdate = await getPendingUpdateInfo(result.interface.version);
-        if (pendingUpdate) {
-          pendingUpdatePath = pendingUpdate.downloadSavePath ?? null;
-          hasPendingUpdate = true;
-          if (isTauri()) {
-            void cleanupOrphanCache(pendingUpdatePath);
-          }
-          log.info('检测到待安装更新:', pendingUpdate.versionName);
-          // 恢复更新状态
-          setUpdateInfo({
-            hasUpdate: true,
-            versionName: pendingUpdate.versionName,
-            releaseNote: pendingUpdate.releaseNote,
-            channel: pendingUpdate.channel,
-            fileSize: pendingUpdate.fileSize,
-            updateType: pendingUpdate.updateType,
-            downloadSource: pendingUpdate.downloadSource,
-            fullPackage: pendingUpdate.fullPackage,
-          });
-          setDownloadSavePath(pendingUpdate.downloadSavePath);
-          useAppStore.getState().resetInstallState();
-          setDownloadStatus('completed');
-        }
+        clearPendingUpdateInfo();
       }
 
       if (isTauri()) {
-        void cleanupOrphanCache(pendingUpdatePath);
+        void cleanupOrphanCache(null);
       }
-
-      // 启动时若已有下载好的待安装包，先自动安装并重启到新版本再执行任务；失败或外部安装程序时再继续启动任务。
-      if (hasPendingUpdate && isTauri() && !import.meta.env.DEV) {
-        const installed = await tryAutoInstallUpdate();
-        if (installed && useAppStore.getState().installStatus === 'completed') {
-          return;
-        }
-      }
-
-      setUpdateStartupReady(true);
     } catch (err) {
       log.error('加载 interface.json 失败:', err);
       setErrorMessage(err instanceof Error ? err.message : t('taskRuntime.loadFailed'));

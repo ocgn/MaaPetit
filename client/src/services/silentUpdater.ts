@@ -3,7 +3,6 @@ import { toast } from 'sonner';
 import i18n from '@/i18n';
 import { useAppStore } from '@/stores/appStore';
 import type { DownloadStatus, InstallStatus, UpdateInfo } from '@/stores/types';
-import { normalizeAutoUpdateInterval } from '@/types/config';
 import { isTauri } from '@/utils/paths';
 import { loggers } from '@/utils/logger';
 import {
@@ -31,7 +30,6 @@ import {
 } from './updateService';
 
 let applying = false;
-let lastBackgroundCheck = Number.NEGATIVE_INFINITY;
 let downloadId = 0;
 let autoTaskLaunchPending = false;
 
@@ -78,10 +76,8 @@ export function isAppBusyForUpdate(): boolean {
 }
 
 export function setAutoTaskLaunchPending(pending: boolean): void {
+  // 自动更新已移除，状态变更不再触发后台自动安装
   autoTaskLaunchPending = pending;
-  if (!pending) {
-    void tryAutoInstallUpdate();
-  }
 }
 
 export function hasActionableUpdateAttention(updateInfo?: UpdateInfo | null): boolean {
@@ -157,8 +153,8 @@ export async function startUpdateDownload(info: UpdateInfo | null = useAppStore.
     savePendingUpdateInfo({ versionName: info.versionName, releaseNote: info.releaseNote, channel: info.channel,
       downloadSavePath: result.actualSavePath, fileSize: info.fileSize, updateType: info.updateType,
       downloadSource: info.downloadSource, fullPackage: info.fullPackage, timestamp: Date.now() });
+    // 下载完成后仅标记就绪，等待用户手动触发安装
     state.setDownloadStatus('completed');
-    void tryAutoInstallUpdate();
   } catch (error) {
     if (id !== downloadId || useAppStore.getState().downloadStatus !== 'downloading') {
       return;
@@ -168,7 +164,11 @@ export async function startUpdateDownload(info: UpdateInfo | null = useAppStore.
   }
 }
 
+/** 仅在手动强制检查（force=true）时执行版本检查，绝不自动后台检查或自动开始下载。 */
 export async function checkForSilentUpdate(force = false): Promise<void> {
+  if (!force) {
+    return;
+  }
   const state = useAppStore.getState(), project = state.projectInterface;
   if (
     !isTauri()
@@ -182,11 +182,7 @@ export async function checkForSilentUpdate(force = false): Promise<void> {
   ) {
     return;
   }
-  if (!force && Date.now() - lastBackgroundCheck < 60_000) {
-    return;
-  }
   const channel = state.mirrorChyanSettings.channel;
-  lastBackgroundCheck = Date.now();
   state.setUpdateCheckLoading(true);
   try {
     const result = await checkAndPrepareDownload({
@@ -212,31 +208,32 @@ export async function checkForSilentUpdate(force = false): Promise<void> {
       // Linux / macOS：仅检查并展示上游版本信息，不自动触发后台下载或弹窗安装
       // （见 updateService.platformHasInstallableUpdate）。
       loggers.app.info('当前平台仅检查版本不自动安装，已记录上游版本信息');
-    } else if (result.hasUpdate && result.downloadUrl) {
-      await startUpdateDownload(result);
     }
-  } catch { /* background failures are visible in settings, never as an unsolicited popup */ }
+  } catch { /* 检查失败在设置页展示，不弹未请求的提示框 */ }
   finally {
     state.setUpdateCheckLoading(false);
   }
 }
 
-/** User-triggered retry or channel switch intentionally bypasses the background cooldown. */
+/** 用户手动触发的立即检查更新（仅比对版本，不自动下载或安装）。 */
 export function checkForUpdateNow(): Promise<void> {
   return checkForSilentUpdate(true);
 }
 
-/** Automatically installs and restarts once a downloaded package is ready and no task is active. */
+/** 自动安装已移除，保留兼容导出但始终返回 false。 */
 export function tryAutoInstallUpdate(): Promise<boolean> {
-  return applyUpdateAndRestart({ automatic: true });
+  return Promise.resolve(false);
 }
 
 export async function applyUpdateAndRestart(
   options: { automatic?: boolean } = {},
 ): Promise<boolean> {
-  const automatic = Boolean(options.automatic);
+  // 自动更新已移除，拒绝任何自动安装调用，仅响应用户手动点击安装
+  if (options.automatic) {
+    return false;
+  }
   const state = useAppStore.getState();
-  const allowedInstallStates: InstallStatus[] = automatic ? ['idle'] : ['idle', 'failed'];
+  const allowedInstallStates: InstallStatus[] = ['idle', 'failed'];
   if (
     applying
     || !isTauri()
@@ -250,9 +247,7 @@ export async function applyUpdateAndRestart(
   }
   let suspendedAssist = false;
   let reserved = false;
-  // Claim the install slot before ANY await: suspending the assist notifies the store,
-  // and its subscriber calls tryAutoInstallUpdate() synchronously — a second call must
-  // see `applying` already set instead of hijacking the lock mid-install.
+  // 在任何 await 前占用安装锁，防止并发或重复触发安装流程
   applying = true;
   try {
     const blockers = updateBlockers();
@@ -261,15 +256,11 @@ export async function applyUpdateAndRestart(
       || blockers.runningTasks
       || blockers.dailyWindow
     ) {
-      // Real work keeps the wait-until-idle behaviour; only the assist may be pre-empted.
-      if (!automatic) {
-        toast.warning(i18n.t('silentUpdate.busy'));
-      }
+      // 任务运行期间拒绝打断，提示用户等待结束后再手动安装
+      toast.warning(i18n.t('silentUpdate.busy'));
       return false;
     }
-    // The resident assist never goes idle on its own and is the one busy source we may
-    // pre-empt. The switch alone is enough: `starting`/`waiting` states do not own the
-    // window yet, but the 1s monitor could start a task while begin_update_install runs.
+    // 常驻辅助不会自行结束，手动安装时允许先暂停常驻辅助并在失败时恢复
     if (blockers.assist || explorationEnabled()) {
       try {
         suspendedAssist = await suspendExplorationForUpdate();
@@ -279,13 +270,11 @@ export async function applyUpdateAndRestart(
       }
       if (isAppBusyForUpdate()) {
         if (suspendedAssist) resumeExplorationAfterUpdate();
-        if (!automatic) {
-          toast.warning(i18n.t('silentUpdate.busy'));
-        }
+        toast.warning(i18n.t('silentUpdate.busy'));
         return false;
       }
     }
-    // Only a suspended task can take a beat to report stopped; otherwise retry adds nothing.
+    // 刚暂停任务时可能需短暂等待后端释放运行锁
     const attempts = suspendedAssist ? 3 : 1;
     for (let attempt = 0; attempt < attempts && !reserved; attempt += 1) {
       reserved = await invoke<boolean>('begin_update_install');
@@ -295,9 +284,7 @@ export async function applyUpdateAndRestart(
     }
     if (!reserved) {
       if (suspendedAssist) resumeExplorationAfterUpdate();
-      if (!automatic) {
-        toast.warning(i18n.t('silentUpdate.busy'));
-      }
+      toast.warning(i18n.t('silentUpdate.busy'));
       return false;
     }
     state.setInstallError(null);
@@ -350,44 +337,13 @@ export async function applyUpdateAndRestart(
   }
 }
 
-/** Focus/visibility respect the configured period; reconnect may retry after one minute. */
-export function scheduleAutoUpdateChecks(check: () => Promise<void>, minutes: number = MANDATORY_AUTO_UPDATE_INTERVAL_MINUTES,
-  target: Window = window, visibility: Document = document, clock = () => Date.now()): () => void {
-  let last = Number.NEGATIVE_INFINITY, pending = false, disposed = false;
-  const intervalMs = normalizeAutoUpdateInterval(minutes) * 60_000;
-  const run = async () => {
-    if (disposed || pending || clock() - last < 60_000) {
-      return;
-    }
-    pending = true;
-    last = clock();
-    try {
-      await check();
-    } catch { /* a later wake can retry */ }
-    finally {
-      pending = false;
-    }
-  };
-  const timer = target.setInterval(() => {
-    void run();
-  }, intervalMs);
-  const wake = () => {
-    if (visibility.visibilityState !== 'hidden' && clock() - last >= intervalMs) {
-      void run();
-    }
-  };
-  const reconnect = () => {
-    void run();
-  };
-  target.addEventListener('focus', wake);
-  target.addEventListener('online', reconnect);
-  visibility.addEventListener('visibilitychange', wake);
-  void run();
-  return () => {
-    disposed = true;
-    target.clearInterval(timer);
-    target.removeEventListener('focus', wake);
-    target.removeEventListener('online', reconnect);
-    visibility.removeEventListener('visibilitychange', wake);
-  };
+/** 后台定时与窗口唤醒自动检查已移除，保留空实现以兼容调用签名。 */
+export function scheduleAutoUpdateChecks(
+  _check: () => Promise<void>,
+  _minutes: number = MANDATORY_AUTO_UPDATE_INTERVAL_MINUTES,
+  _target: Window = window,
+  _visibility: Document = document,
+  _clock = () => Date.now(),
+): () => void {
+  return () => {};
 }

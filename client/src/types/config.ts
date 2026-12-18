@@ -514,10 +514,10 @@ export const defaultWindowSize: WindowSize = {
   height: 800,
 };
 
-// 默认 MirrorChyan 设置
+// 默认 MirrorChyan 设置（已移除自动更新，固定关闭）
 export const defaultMirrorChyanSettings: MirrorChyanSettings = {
   channel: 'stable',
-  autoUpdate: true,
+  autoUpdate: false,
   autoCheckIntervalMinutes: 30,
 };
 

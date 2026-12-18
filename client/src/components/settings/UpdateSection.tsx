@@ -4,6 +4,7 @@ import { apiGet, apiPost } from '@/utils/backendApi';
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
+  Download,
   Eye,
   EyeOff,
   AlertCircle,
@@ -37,7 +38,6 @@ import { InstallErrorAlert, ReleaseNotes, DownloadProgressBar } from '../UpdateI
 import {
   startUpdateDownload,
   applyUpdateAndRestart,
-  checkForUpdateNow,
   updateStatusTranslationKey,
 } from '@/services/silentUpdater';
 import { SwitchButton } from '@/components/FormControls';
@@ -251,109 +251,23 @@ export function UpdateSection() {
     setMirrorsError(null);
   }, [mirrorsInput, setMirrorChyanCustomMirrors]);
 
-  // 开始下载
+  // 手动开始下载
   const startDownload = useCallback((info = useAppStore.getState().updateInfo) => startUpdateDownload(info), []);
-
-  // CDK 首次写入系统凭据库后，沿用原有逻辑尝试切换到 Mirror酱下载。
-  const tryMirrorChyanAfterCdkSaved = useCallback(async () => {
-    const isDownloadingFromGitHub =
-      downloadStatus === 'downloading' && updateInfo?.downloadSource === 'github';
-    const isDownloadFailed = downloadStatus === 'failed';
-    const hasUpdateButNoUrl = updateInfo?.hasUpdate && !updateInfo?.downloadUrl;
-    const isPendingGitHubDownload =
-      downloadStatus === 'idle' &&
-      updateInfo?.hasUpdate &&
-      updateInfo?.downloadUrl &&
-      updateInfo?.downloadSource === 'github';
-    const noUpdateInfoYet = !updateInfo && downloadStatus === 'idle';
-
-    const shouldTryMirrorChyan =
-      projectInterface?.mirrorchyan_rid &&
-      (isDownloadingFromGitHub ||
-        isDownloadFailed ||
-        hasUpdateButNoUrl ||
-        isPendingGitHubDownload ||
-        noUpdateInfoYet);
-
-    if (!shouldTryMirrorChyan) return;
-
-    if (isDownloadingFromGitHub) {
-      addDebugLog('检测到新 CDK，正在停止 GitHub 下载并切换到 Mirror酱...');
-      await cancelDownload();
-    } else if (isDownloadFailed) {
-      addDebugLog('检测到新 CDK，下载之前失败，尝试使用 Mirror酱 重新下载...');
-    } else if (isPendingGitHubDownload) {
-      addDebugLog('检测到新 CDK，GitHub 下载等待中，切换到 Mirror酱...');
-    } else if (noUpdateInfoYet) {
-      addDebugLog('检测到新 CDK，尚未获取到更新信息，使用 Mirror酱 检查更新...');
-    } else {
-      addDebugLog('检测到新 CDK，尝试获取 Mirror酱 下载链接...');
-    }
-
-    resetDownloadState();
-
-    setUpdateCheckLoading(true);
-    try {
-      const result = await checkAndPrepareDownload({
-        resourceId: projectInterface!.mirrorchyan_rid!,
-        currentVersion: projectInterface!.version || '',
-        channel: mirrorChyanSettings.channel,
-        userAgent: 'MaaPetit',
-        githubUrl: projectInterface!.github,
-        proxyUrl: proxySettings?.url,
-        projectName: projectInterface!.name,
-      });
-
-      if (result) {
-        setUpdateInfo(result);
-        if (result.hasUpdate && result.downloadUrl && result.downloadSource === 'mirrorchyan') {
-          addDebugLog(`已切换到 Mirror酱 下载: ${result.versionName}`);
-          await startDownload(result);
-        } else if (result.hasUpdate && result.downloadUrl) {
-          addDebugLog(`CDK 无效或不匹配，继续使用 ${result.downloadSource} 下载`);
-          await startDownload(result);
-        } else {
-          addDebugLog('无法获取 Mirror酱 下载链接，请检查 CDK');
-        }
-      }
-    } catch (err) {
-      addDebugLog(`切换下载源失败: ${err}`);
-    } finally {
-      setUpdateCheckLoading(false);
-    }
-  }, [
-    downloadStatus,
-    updateInfo,
-    projectInterface,
-    proxySettings,
-    mirrorChyanSettings.channel,
-    resetDownloadState,
-    setUpdateCheckLoading,
-    setUpdateInfo,
-    startDownload,
-    addDebugLog,
-  ]);
 
   const credentialErrorMessage = useCallback((error: unknown) => {
     return error instanceof Error ? error.message : String(error);
   }, []);
 
-  // 保存新 CDK：完整值只发送给 Rust，由操作系统凭据库接管。
+  // 保存新 CDK：完整值只发送给 Rust，由操作系统凭据库接管，不自动触发检查或下载。
   const handleSaveCdk = useCallback(async () => {
     const value = cdkInput.trim();
     if (!value) return;
-
-    const wasConfigured =
-      credentialStatus?.cdkConfigured ?? mirrorChyanSettings.cdkConfigured ?? false;
 
     setSavingCdk(true);
     setCredentialError(null);
     try {
       await saveMirrorChyanCdk(value);
       setCdkInput('');
-      if (!wasConfigured) {
-        await tryMirrorChyanAfterCdkSaved();
-      }
     } catch (error) {
       setCredentialError(t('mirrorChyan.credentialSaveFailed', { error: credentialErrorMessage(error) }));
     } finally {
@@ -361,10 +275,7 @@ export function UpdateSection() {
     }
   }, [
     cdkInput,
-    credentialStatus?.cdkConfigured,
-    mirrorChyanSettings.cdkConfigured,
     saveMirrorChyanCdk,
-    tryMirrorChyanAfterCdkSaved,
     t,
     credentialErrorMessage,
   ]);
@@ -421,10 +332,8 @@ export function UpdateSection() {
     clearPendingUpdateInfo();
     resetDownloadState();
     setUpdateInfo(null);
+    // 切换频道仅清空旧状态，不再自动触发检查更新
     setMirrorChyanChannel(channel);
-    if (!isDebugMode && isDesktop) {
-      void checkForUpdateNow();
-    }
   }, [
     mirrorChyanSettings.channel,
     installStatus,
@@ -432,8 +341,6 @@ export function UpdateSection() {
     resetDownloadState,
     setUpdateInfo,
     setMirrorChyanChannel,
-    isDebugMode,
-    isDesktop,
   ]);
 
   // 慢速下载引导：本身已在更新分区内，把 CDK 输入框滚进视野即可，不抢焦点
@@ -514,9 +421,8 @@ export function UpdateSection() {
           addDebugLog(`发现新版本: ${result.versionName}`);
           if (result.downloadUrl) {
             addDebugLog(
-              `下载来源: ${result.downloadSource === 'github' ? 'GitHub' : 'Mirror酱 CDN'}`,
+              `下载来源: ${result.downloadSource === 'github' ? 'GitHub' : 'Mirror酱 CDN'}（等待手动下载）`,
             );
-            startDownload(result);
           } else {
             addDebugLog('无可用下载链接');
           }
@@ -579,7 +485,7 @@ export function UpdateSection() {
         </div>
       )}
 
-      {/* #166 强制频道自动更新状态卡 */}
+      {/* 手动更新状态卡（已关闭自动更新） */}
       <div className="mp-card">
         {!isDesktop ? <HostUpdate version={projectInterface?.version ?? ''} channel={mirrorChyanSettings.channel} /> : <div className="mp-set-row">
           <div className="mp-set-row-left">
@@ -823,9 +729,15 @@ export function UpdateSection() {
                 )}
 
                 {platformCanInstall && updateInfo.downloadUrl && downloadStatus === 'idle' && (
-                  <div className="flex items-center gap-2 text-xs text-text-muted">
-                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                    <span>{t('mirrorChyan.preparingDownload')}</span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void startDownload(updateInfo)}
+                      className="mp-btn mp-btn-sm mp-btn-primary"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>{t('mirrorChyan.downloadNow')}</span>
+                    </button>
                   </div>
                 )}
               </div>

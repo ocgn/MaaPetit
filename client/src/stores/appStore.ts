@@ -504,7 +504,8 @@ let legacyCredentialFields: Record<string, unknown> = {};
 function persistableMirrorChyanSettings(settings: MirrorChyanSettings): MirrorChyanSettings {
   const persisted: Record<string, unknown> = {
     channel: settings.channel,
-    autoUpdate: settings.autoUpdate !== false,
+    // 自动更新已移除，持久化配置始终固化为 false
+    autoUpdate: false,
     autoCheckIntervalMinutes: normalizeAutoUpdateInterval(settings.autoCheckIntervalMinutes),
     cdkConfigured: settings.cdkConfigured,
     cdkLast4: settings.cdkLast4,
@@ -1853,7 +1854,8 @@ export const useAppStore = create<AppState>()(
             }
             delete safe[key];
           }
-          return { ...defaultMirrorChyanSettings, ...safe, autoUpdate: safe.autoUpdate !== false,
+          // 无论旧配置是否写入 autoUpdate=true，加载后一律强制关闭自动更新
+          return { ...defaultMirrorChyanSettings, ...safe, autoUpdate: false,
             autoCheckIntervalMinutes: normalizeAutoUpdateInterval(safe.autoCheckIntervalMinutes as number | undefined) } as typeof defaultMirrorChyanSettings;
         })(),
         proxySettings: config.settings.proxy,
@@ -2445,7 +2447,8 @@ export const useAppStore = create<AppState>()(
         mirrorChyanSettings: { ...state.mirrorChyanSettings, ...mirrorChyanMetadata(status) },
       }));
     },
-    setMirrorChyanAutoUpdate: (autoUpdate) => set((state) => ({ mirrorChyanSettings: { ...state.mirrorChyanSettings, autoUpdate } })),
+    // 自动更新已移除，保留兼容接口但始终保持关闭
+    setMirrorChyanAutoUpdate: (_autoUpdate) => set((state) => ({ mirrorChyanSettings: { ...state.mirrorChyanSettings, autoUpdate: false } })),
     setMirrorChyanAutoCheckInterval: (minutes) => set((state) => ({ mirrorChyanSettings: { ...state.mirrorChyanSettings, autoCheckIntervalMinutes: normalizeAutoUpdateInterval(minutes) } })),
     setMirrorChyanChannel: (channel) =>
       set((state) => ({
