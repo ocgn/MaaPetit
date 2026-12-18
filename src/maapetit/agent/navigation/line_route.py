@@ -88,6 +88,11 @@ YAW_BIG_TURN_DEG: float = 15.0
 YAW_BIG_TURN_MAX_PX: int = 780
 LEG_GOES_ON_PX: float = 40.0
 START_RAIL_MAX_PX: float = 70.0
+# 起跑时角色若站偏白线约 1 格（70..130px）且附近白线清晰，先自动横向回正再复查起跑方向。
+START_RECENTER_MAX_PX: float = 130.0
+START_RECENTER_MIN_LEG_ROWS: int = 40
+# 起跑时脚下近处白线被树冠遮挡、但前方同直线存在清晰续接白线时，要求拟合行数足够稳固再放行。
+START_HIDDEN_MIN_LEG_ROWS: int = 30
 CORNER_AT_FEET_DY_PX: float = 40.0
 CORNER_ROW_AHEAD_TOL_PX: float = 14.0
 CORNER_ROW_BEHIND_TOL_PX: float = 24.0
@@ -443,6 +448,15 @@ def track_corner(
     return max(ahead, key=lambda b: b.dy) if ahead else None
 
 
+def _has_hidden_resume_ahead(view: LineRouteView) -> bool:
+    """判断起跑时脚下近处白线虽被树冠遮挡，但前方同直线仍有足够稳固的续接白线。"""
+    return (
+        view.hidden_ahead
+        and view.resume_ahead_px is not None
+        and view.leg_rows >= START_HIDDEN_MIN_LEG_ROWS
+    )
+
+
 def start_quarter_turns(view: LineRouteView) -> int | None:
     """Camera turn that puts the route's way on from the start tile up the screen; `None` if no line at feet."""
     ox = float(PLAYER_TILE_CENTER_XY[0])
@@ -452,6 +466,8 @@ def start_quarter_turns(view: LineRouteView) -> int | None:
     br = branch_at_feet(view)
     if br is not None:
         return -1 if br.side == "west" else 1
+    if on_leg and _has_hidden_resume_ahead(view):
+        return 0
     if on_leg and view.behind_px >= LEG_GOES_ON_PX:
         return 2
     return None
@@ -700,6 +716,38 @@ class LineRouteNavigator:
             frame = _capture_or(runtime, frame)
         view = self.observe(frame)
         k_start = start_quarter_turns(view)
+        ox = float(PLAYER_TILE_CENTER_XY[0])
+        if (
+            k_start is None
+            and view.rail_x is not None
+            and START_RAIL_MAX_PX < abs(view.rail_x - ox) <= START_RECENTER_MAX_PX
+            and view.leg_rows >= START_RECENTER_MIN_LEG_ROWS
+            and (
+                view.ahead_px >= LEG_GOES_ON_PX
+                or view.behind_px >= LEG_GOES_ON_PX
+                or _has_hidden_resume_ahead(view)
+            )
+        ):
+            # 角色起跑站偏约 1 格但附近白线清晰：先自动横移回正到白线上，再复查起跑方向。
+            runtime.log(
+                f"起跑时角色偏离白线 {view.rail_x - ox:+.0f}px，尝试自动横移回正到白线上。",
+                detail=True,
+            )
+            recenter_on_rail(
+                runtime,
+                adapter,
+                self.observe,
+                min_offset_px=RECENTER_MIN_OFFSET_PX,
+                max_pulses=3,
+                log_tag="起跑",
+            )
+            if not runtime.stopped:
+                frame = _capture_or(runtime, frame)
+                if align_camera:
+                    align_camera_to_line(runtime, adapter, max_iters=3, camera_move_fn=self.camera_move_fn)
+                    frame = _capture_or(runtime, frame)
+                view = self.observe(frame)
+                k_start = start_quarter_turns(view)
         if k_start is None:
             if missing_line_msg:
                 runtime.log(missing_line_msg)

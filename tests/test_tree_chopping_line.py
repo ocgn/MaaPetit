@@ -1606,3 +1606,93 @@ class PartialTileTrustTests(unittest.TestCase):
 
         self.assertIsNone(nav.corner, "直道畅通且单帧假分叉未复现时应自动清除假拐角")
         self.assertFalse(any(st.corner_here for st in states), "直道树冠遮挡段不应误触发 90° 转弯")
+
+    def test_start_quarter_turns_accepts_canopy_occluded_resumed_line_and_rejects_weak_noise(self) -> None:
+        # 复现 12-18 16:53:58：角色在白线旁（rail=-46px），前方近处被银杏树冠遮挡（ahead=0），
+        # 但同直线远端清晰续接（resume_ahead_px=255, leg_rows=86），应允许朝前起跑。
+        from maapetit.agent.navigation.line_route import start_quarter_turns
+        from maapetit.agent.tree_chopping_line import LineRouteView
+
+        occluded_ok = LineRouteView(
+            OX - 46.0, 6.3, 0.0, 0.0, (), False, True, 2995, under_feet=False, leg_rows=86, resume_ahead_px=255.0
+        )
+        self.assertEqual(start_quarter_turns(occluded_ok), 0)
+
+        # 拟合行数过少或没有续接白线时仍必须拒绝，避免误起跑。
+        weak_noise = LineRouteView(
+            OX - 40.0, 1.0, 0.0, 0.0, (), False, True, 400, under_feet=False, leg_rows=18, resume_ahead_px=220.0
+        )
+        self.assertIsNone(start_quarter_turns(weak_noise))
+
+        no_resume = LineRouteView(
+            OX - 40.0, 1.0, 0.0, 0.0, (), False, True, 1200, under_feet=False, leg_rows=60, resume_ahead_px=None
+        )
+        self.assertIsNone(start_quarter_turns(no_resume))
+
+        # 复现 12-18 16:54:38：树冠完全盖死、画面无有效白线时安全拒绝。
+        no_line = LineRouteView(None, None, 0.0, 0.0, (), False, False, 1574, under_feet=False, leg_rows=0)
+        self.assertIsNone(start_quarter_turns(no_line))
+
+    def test_startup_recenters_when_standing_one_tile_off_clear_line(self) -> None:
+        # 复现 12-18 16:53:44：起跑时角色偏离清晰白线约 1 格（rail=-87px），应先自动横移回正再成功起跑；
+        # 超过 130px（如隔壁两格平行路）或被树干卡住无法回正时仍安全拒绝。
+        from types import SimpleNamespace
+        from maapetit.agent.navigation import line_route as lr
+        from maapetit.agent.tree_chopping_line import LineRouteView
+
+        dummy_frame = np.zeros((10, 10, 3), dtype=np.uint8)
+        recenter_calls: list[str] = []
+
+        def _make_rt():
+            return SimpleNamespace(
+                log=lambda *_a, **_kw: None,
+                stopped=False,
+                capture=lambda: dummy_frame,
+                sleep=lambda *_a, **_kw: None,
+            )
+
+        # 场景 1：偏离 -87px，横移后回到 -12px，顺利起跑。
+        state = {"centered": False}
+
+        def _obs_recenter(_frame):
+            rail = OX - 12.0 if state["centered"] else OX - 87.0
+            return LineRouteView(rail, -2.0, 140.0, 0.0, (), False, True, 3200, under_feet=False, leg_rows=196)
+
+        def _fake_recenter(_rt, _ad, _obs, **kwargs):
+            recenter_calls.append(str(kwargs.get("log_tag")))
+            state["centered"] = True
+            return (OX - 12.0, "west")
+
+        nav = lr.LineRouteNavigator(observe=_obs_recenter)
+        with (
+            patch.object(lr, "ensure_walk_mode"),
+            patch.object(lr, "recenter_on_rail", side_effect=_fake_recenter),
+        ):
+            res = nav.startup(_make_rt(), SimpleNamespace(), align_camera=False)  # type: ignore[arg-type]
+        self.assertTrue(res.ok)
+        self.assertEqual(res.k_start, 0)
+        self.assertEqual(recenter_calls, ["起跑"])
+
+        # 场景 2：偏离 -180px（超出 130px 保护上限），不触发横移直接拒绝。
+        recenter_calls.clear()
+        far_view = LineRouteView(OX - 180.0, 0.0, 200.0, 0.0, (), False, False, 3000, under_feet=False, leg_rows=180)
+        nav_far = lr.LineRouteNavigator(observe=lambda _f: far_view)
+        with (
+            patch.object(lr, "ensure_walk_mode"),
+            patch.object(lr, "recenter_on_rail", side_effect=_fake_recenter),
+        ):
+            res_far = nav_far.startup(_make_rt(), SimpleNamespace(), align_camera=False)  # type: ignore[arg-type]
+        self.assertFalse(res_far.ok)
+        self.assertEqual(res_far.reason, "no_start_line")
+        self.assertEqual(recenter_calls, [])
+
+        # 场景 3：起跑偏离 -95px 但横移被树干挡住（回正后仍偏离 -85px），安全拒绝不盲走。
+        stuck_view = LineRouteView(OX - 85.0, 0.0, 140.0, 0.0, (), False, False, 3000, under_feet=False, leg_rows=160)
+        nav_stuck = lr.LineRouteNavigator(observe=lambda _f: stuck_view)
+        with (
+            patch.object(lr, "ensure_walk_mode"),
+            patch.object(lr, "recenter_on_rail", return_value=(OX - 85.0, "west")),
+        ):
+            res_stuck = nav_stuck.startup(_make_rt(), SimpleNamespace(), align_camera=False)  # type: ignore[arg-type]
+        self.assertFalse(res_stuck.ok)
+        self.assertEqual(res_stuck.reason, "no_start_line")
